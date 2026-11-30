@@ -7,14 +7,37 @@
 //! Per-axis is what lets the player slide along a wall rather than stick to
 //! it: the blocked axis stops, the others carry on.
 //!
-//! The collision maths is plain functions over an "is this block solid"
+//!
+//! Blocks aren't all cubes: each has a shape, a list of boxes (a slab is the
+//! bottom half, a stair two halves), and the player collides with those.
+//! Walking into anything no taller than [`config::STEP_HEIGHT`] steps up
+//! onto it instead of stopping, so slabs and stairs can be walked up; a full
+//! block still needs a jump. Stepping moves the player up at once, so
+//! [`StepSmoothing`] records how far, for the body and camera to ease up
+//! over a few frames instead of snapping.
+//!
+//! The collision maths is plain functions over a "which boxes is this block"
 //! callback, so it's unit-tested below without a world or an `App`.
 
 use bevy::prelude::*;
 
 use super::{Flying, MovementIntent, Player};
 use crate::config::player as config;
-use crate::world::LoadedChunks;
+use crate::world::{BlockBox, LoadedChunks};
+
+/// How a block's shape is looked up: the boxes it's made of, in its own unit
+/// cube, at an integer world coordinate.
+trait Shapes: Fn(IVec3) -> &'static [BlockBox] {}
+impl<F: Fn(IVec3) -> &'static [BlockBox]> Shapes for F {}
+
+/// How far below its true position the player is drawn, in blocks, after
+/// stepping up: `0` normally, negative just after a step, easing back.
+///
+/// Physics lifts the player onto a step in one frame; drawing the body and
+/// placing the camera this much lower lets both rise smoothly instead.
+/// Read by `animation` and `camera::follow`.
+#[derive(Component, Default, Clone, Copy, PartialEq, Debug)]
+pub(crate) struct StepSmoothing(pub(crate) f32);
 
 /// The player's physical state carried between frames.
 #[derive(Component, Default)]
@@ -39,9 +62,16 @@ impl Motion {
     }
 
     /// Whether the player is standing on something solid. Read by
-    /// `player::animation`, which only swings the legs on the ground.
+    /// `player::animation`, which only strides on the ground.
     pub(crate) fn grounded(&self) -> bool {
         self.grounded
+    }
+
+    /// Vertical speed on foot, blocks per second, positive up. Read by
+    /// `player::animation` for the jumping and falling pose and how hard a
+    /// landing is. Zero while flying and on the frame of landing.
+    pub(crate) fn vertical_velocity(&self) -> f32 {
+        self.vertical_velocity
     }
 }
 
@@ -77,13 +107,22 @@ const INITIALLY_ENABLED: bool = true;
 
 /// Moves the player by what [`MovementIntent`] asks for, under gravity unless
 /// [`Flying`], stopping at terrain unless [`CollisionEnabled`] is off.
+/// Everything about the player physics reads and moves.
+type PhysicsBody = (
+    &'static mut Transform,
+    &'static mut Motion,
+    &'static mut StepSmoothing,
+    &'static MovementIntent,
+    &'static Flying,
+);
+
 pub(super) fn apply_physics(
     time: Res<Time>,
     world: Res<LoadedChunks>,
     collision: Res<CollisionEnabled>,
-    mut player: Query<(&mut Transform, &mut Motion, &MovementIntent, &Flying), With<Player>>,
+    mut player: Query<PhysicsBody, With<Player>>,
 ) {
-    let Ok((mut transform, mut motion, intent, flying)) = player.single_mut() else {
+    let Ok((mut transform, mut motion, mut smoothing, intent, flying)) = player.single_mut() else {
         return;
     };
     let dt = time.delta_secs();
@@ -125,8 +164,18 @@ pub(super) fn apply_physics(
         return;
     }
 
-    let moved = move_and_collide(transform.translation, delta, |block| world.is_solid(block));
+    // Stepping up is for walking: on the ground, not in flight.
+    let can_step = motion.grounded && !flying.0;
+    let moved = move_and_collide(
+        transform.translation,
+        delta,
+        |block| world.collision_boxes(block),
+        can_step,
+    );
     motion.horizontal_collision = moved.blocked.x || moved.blocked.z;
+    if moved.stepped > 0.0 {
+        smoothing.0 = lagged_after_step(smoothing.0, moved.stepped);
+    }
 
     if moved.stuck {
         // Inside a chunk that hasn't generated yet: wait, from rest, and
@@ -146,6 +195,30 @@ pub(super) fn apply_physics(
     }
 }
 
+/// The [`StepSmoothing`] after stepping up `stepped` blocks: that much
+/// further below, but never more than one step behind. Sprinting up stairs
+/// steps faster than the smoothing eases, and an unbounded lag would sink
+/// the body into the stairs it's climbing.
+fn lagged_after_step(lag: f32, stepped: f32) -> f32 {
+    (lag - stepped).max(-config::STEP_HEIGHT)
+}
+
+/// Eases [`StepSmoothing`] back to zero after a step up. Skips the work
+/// whenever there's nothing to ease, which is nearly always.
+pub(super) fn settle_step_smoothing(
+    time: Res<Time>,
+    mut player: Query<&mut StepSmoothing, With<Player>>,
+) {
+    let Ok(mut smoothing) = player.single_mut() else {
+        return;
+    };
+    if smoothing.0 == 0.0 {
+        return;
+    }
+    let eased = smoothing.0 * (-config::STEP_SMOOTHING_RATE * time.delta_secs()).exp();
+    smoothing.0 = if eased.abs() < 1e-3 { 0.0 } else { eased };
+}
+
 /// The furthest the box moves in one collision step. Under one block, so a
 /// single step can never jump clean over a block-thick wall or floor; a
 /// longer move (a fast fall, a slow frame) is split into several steps.
@@ -163,22 +236,26 @@ struct Moved {
     blocked: BVec3,
     /// The box started inside something solid and didn't move at all.
     stuck: bool,
+    /// How far, in total, the box stepped up onto something on the way.
+    stepped: f32,
 }
 
 /// Moves the player's box from `position` by `delta`, one axis at a time,
-/// stopping each axis flush against the first solid block in its way.
+/// stopping each axis flush against the first solid box in its way — or,
+/// when `can_step`, stepping up onto it instead if it's low enough.
 ///
 /// Vertical goes first in each step, so landing is settled before sliding:
 /// a player walking along the ground never snags on the block they're
-/// standing on. If the box already overlaps a solid block before moving —
+/// standing on. If the box already overlaps something solid before moving —
 /// in practice, only a chunk that hasn't generated yet — nothing moves and
 /// the result says `stuck`, rather than guessing which way is out.
-fn move_and_collide(position: Vec3, delta: Vec3, is_solid: impl Fn(IVec3) -> bool) -> Moved {
-    if overlaps_solid(position, &is_solid) {
+fn move_and_collide(position: Vec3, delta: Vec3, shapes: impl Shapes, can_step: bool) -> Moved {
+    if overlaps_solid(position, &shapes) {
         return Moved {
             position,
             blocked: BVec3::TRUE,
             stuck: true,
+            stepped: 0.0,
         };
     }
 
@@ -186,15 +263,27 @@ fn move_and_collide(position: Vec3, delta: Vec3, is_solid: impl Fn(IVec3) -> boo
     let step = delta / steps as f32;
     let mut position = position;
     let mut blocked = [false; 3];
+    let mut stepped = 0.0;
 
     for _ in 0..steps {
         for axis in [1, 0, 2] {
             if blocked[axis] || step[axis] == 0.0 {
                 continue;
             }
-            let (next, hit) = move_axis(position, axis, step[axis], &is_solid);
-            position = next;
-            blocked[axis] = hit;
+            let (next, hit) = move_axis(position, axis, step[axis], &shapes);
+            let climbed = (hit && can_step && axis != 1)
+                .then(|| step_up(position, axis, step[axis], &shapes))
+                .flatten();
+            match climbed {
+                Some((next, rise)) => {
+                    position = next;
+                    stepped += rise;
+                }
+                None => {
+                    position = next;
+                    blocked[axis] = hit;
+                }
+            }
         }
     }
 
@@ -202,38 +291,73 @@ fn move_and_collide(position: Vec3, delta: Vec3, is_solid: impl Fn(IVec3) -> boo
         position,
         blocked: BVec3::from(blocked),
         stuck: false,
+        stepped,
     }
 }
 
+/// Tries walking onto whatever blocked a horizontal move: lift the box by
+/// [`config::STEP_HEIGHT`], make the move, and settle back down onto what's
+/// there. Returns where the box ends up and how far it rose, or `None` if
+/// that doesn't work — there's no room above, the obstacle is taller than a
+/// step, or the box would come back down where it started.
+fn step_up(position: Vec3, axis: usize, amount: f32, shapes: &impl Shapes) -> Option<(Vec3, f32)> {
+    // A hair over the step, so a box resting the usual hair above the
+    // ground clears a step exactly that tall.
+    let lift = config::STEP_HEIGHT + 2.0 * EPSILON;
+    let lifted = position + Vec3::Y * lift;
+    if overlaps_solid(lifted, shapes) {
+        return None;
+    }
+    let (forward, _) = move_axis(lifted, axis, amount, shapes);
+    if forward[axis] == lifted[axis] {
+        return None;
+    }
+
+    // Back down onto whatever it's now over, in moves no longer than
+    // `MAX_STEP` so nothing is skipped through.
+    let mut landed = forward;
+    let mut remaining = lift;
+    while remaining > 0.0 {
+        let drop = remaining.min(MAX_STEP);
+        let (next, hit) = move_axis(landed, 1, -drop, shapes);
+        landed = next;
+        remaining -= drop;
+        if hit {
+            break;
+        }
+    }
+
+    let rise = landed.y - position.y;
+    (rise > EPSILON).then_some((landed, rise))
+}
+
 /// Moves along one axis by `amount` (at most [`MAX_STEP`]), or, if that
-/// would overlap a solid block, stops flush against it. Returns the new
-/// position and whether a block got in the way.
-fn move_axis(
-    position: Vec3,
-    axis: usize,
-    amount: f32,
-    is_solid: &impl Fn(IVec3) -> bool,
-) -> (Vec3, bool) {
+/// would overlap something solid, stops flush against the nearest box in the
+/// way. Returns the new position and whether anything got in the way.
+fn move_axis(position: Vec3, axis: usize, amount: f32, shapes: &impl Shapes) -> (Vec3, bool) {
     let mut moved = position;
     moved[axis] += amount;
-    if !overlaps_solid(moved, is_solid) {
+    let mut hits = solid_boxes_overlapping(moved, shapes).peekable();
+    if hits.peek().is_none() {
         return (moved, false);
     }
 
-    // The step is under a block long, so the only blocks it can have run
-    // into are the single layer just past the box's leading face — and that
-    // layer's near boundary is a whole number.
-    let (min, max) = bounds(moved);
+    // Stop just short of the nearest face met: the lowest near side of
+    // anything hit going up an axis, the highest far side going down.
     let (below, above) = extents(axis);
     let flush = if amount > 0.0 {
-        (max[axis].floor() - above - EPSILON).max(position[axis])
+        let nearest = hits.map(|(min, _)| min[axis]).fold(f32::INFINITY, f32::min);
+        (nearest - above - EPSILON).max(position[axis])
     } else {
-        (min[axis].floor() + 1.0 + below + EPSILON).min(position[axis])
+        let nearest = hits
+            .map(|(_, max)| max[axis])
+            .fold(f32::NEG_INFINITY, f32::max);
+        (nearest + below + EPSILON).min(position[axis])
     };
 
     let mut stopped = position;
     stopped[axis] = flush;
-    if overlaps_solid(stopped, is_solid) {
+    if overlaps_solid(stopped, shapes) {
         return (position, true);
     }
     (stopped, true)
@@ -259,37 +383,69 @@ fn bounds(position: Vec3) -> (Vec3, Vec3) {
     )
 }
 
-/// Whether the box at `position` overlaps any solid block.
+/// Whether the box at `position` overlaps anything solid.
+fn overlaps_solid(position: Vec3, shapes: &impl Shapes) -> bool {
+    solid_boxes_overlapping(position, shapes).next().is_some()
+}
+
+/// Every solid box, in world space as `(min, max)`, that the player's box at
+/// `position` overlaps.
 ///
-/// A box that only *touches* a block face (its edge exactly on a whole
-/// number) doesn't count — `ceil(max) - 1` leaves out the block that starts
-/// where the box ends — so standing exactly on the ground isn't overlapping
-/// it.
-fn overlaps_solid(position: Vec3, is_solid: &impl Fn(IVec3) -> bool) -> bool {
+/// Only a real overlap counts: a box that just *touches* a face (standing
+/// exactly on the ground) doesn't. For the same reason, the blocks searched
+/// leave out any that only start where the box ends.
+fn solid_boxes_overlapping(
+    position: Vec3,
+    shapes: &impl Shapes,
+) -> impl Iterator<Item = (Vec3, Vec3)> {
     let (min, max) = bounds(position);
     let low = min.floor().as_ivec3();
     let high = max.ceil().as_ivec3() - IVec3::ONE;
-    for y in low.y..=high.y {
-        for z in low.z..=high.z {
-            for x in low.x..=high.x {
-                if is_solid(IVec3::new(x, y, z)) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
+    (low.y..=high.y)
+        .flat_map(move |y| (low.z..=high.z).map(move |z| (y, z)))
+        .flat_map(move |(y, z)| (low.x..=high.x).map(move |x| IVec3::new(x, y, z)))
+        .flat_map(move |block| {
+            let corner = block.as_vec3();
+            shapes(block)
+                .iter()
+                .map(move |part| (corner + Vec3::from(part.min), corner + Vec3::from(part.max)))
+        })
+        .filter(move |&(box_min, box_max)| min.cmplt(box_max).all() && max.cmpgt(box_min).all())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    use crate::world::Block;
+
     const HALF_WIDTH: f32 = config::HITBOX_WIDTH / 2.0;
 
-    /// Solid everywhere below `y = 0`, so the ground's surface is at `0`.
-    fn ground(block: IVec3) -> bool {
-        block.y < 0
+    /// A shape lookup from a "which blocks are full cubes" rule.
+    fn cubes(solid: impl Fn(IVec3) -> bool) -> impl Shapes {
+        move |block| {
+            if solid(block) {
+                Block::full_cube()
+            } else {
+                &[]
+            }
+        }
+    }
+
+    /// Full cubes everywhere below `y = 0`, so the ground's surface is at `0`.
+    fn ground(block: IVec3) -> &'static [BlockBox] {
+        cubes(|block: IVec3| block.y < 0)(block)
+    }
+
+    /// The ground, with `block` placed on it at `at`.
+    fn ground_with(at: IVec3, block: Block) -> impl Shapes {
+        move |position| {
+            if position == at {
+                block.boxes()
+            } else {
+                ground(position)
+            }
+        }
     }
 
     fn close(a: f32, b: f32) -> bool {
@@ -300,14 +456,19 @@ mod tests {
     fn moving_through_open_air_goes_the_whole_way() {
         let start = Vec3::new(0.5, 5.0, 0.5);
         let delta = Vec3::new(1.0, -1.0, 0.5);
-        let moved = move_and_collide(start, delta, ground);
+        let moved = move_and_collide(start, delta, ground, false);
         assert!(moved.position.abs_diff_eq(start + delta, 1e-5));
         assert_eq!(moved.blocked, BVec3::FALSE);
     }
 
     #[test]
     fn falling_lands_flush_on_the_ground() {
-        let moved = move_and_collide(Vec3::new(0.5, 1.0, 0.5), Vec3::new(0.0, -3.0, 0.0), ground);
+        let moved = move_and_collide(
+            Vec3::new(0.5, 1.0, 0.5),
+            Vec3::new(0.0, -3.0, 0.0),
+            ground,
+            false,
+        );
         assert!(
             close(moved.position.y, EPSILON),
             "landed at {}",
@@ -318,8 +479,13 @@ mod tests {
 
     #[test]
     fn a_long_fall_does_not_tunnel_through_a_one_block_floor() {
-        let floor = |block: IVec3| block.y == 0;
-        let moved = move_and_collide(Vec3::new(0.5, 10.0, 0.5), Vec3::new(0.0, -20.0, 0.0), floor);
+        let floor = cubes(|block: IVec3| block.y == 0);
+        let moved = move_and_collide(
+            Vec3::new(0.5, 10.0, 0.5),
+            Vec3::new(0.0, -20.0, 0.0),
+            floor,
+            false,
+        );
         assert!(
             close(moved.position.y, 1.0 + EPSILON),
             "landed at {}",
@@ -329,17 +495,22 @@ mod tests {
 
     #[test]
     fn walking_into_a_wall_stops_flush_against_it() {
-        let wall = |block: IVec3| block.y < 0 || block.x >= 3;
-        let moved = move_and_collide(Vec3::new(1.0, 0.0, 0.5), Vec3::new(5.0, 0.0, 0.0), wall);
+        let wall = cubes(|block: IVec3| block.y < 0 || block.x >= 3);
+        let moved = move_and_collide(
+            Vec3::new(1.0, 0.0, 0.5),
+            Vec3::new(5.0, 0.0, 0.0),
+            wall,
+            false,
+        );
         assert!(close(moved.position.x, 3.0 - HALF_WIDTH - EPSILON));
         assert!(moved.blocked.x);
     }
 
     #[test]
     fn a_wall_only_stops_the_axis_that_hits_it() {
-        let wall = |block: IVec3| block.y < 0 || block.x >= 3;
+        let wall = cubes(|block: IVec3| block.y < 0 || block.x >= 3);
         let start = Vec3::new(1.0, 0.0, 0.5);
-        let moved = move_and_collide(start, Vec3::new(5.0, 0.0, 2.0), wall);
+        let moved = move_and_collide(start, Vec3::new(5.0, 0.0, 2.0), wall, false);
         assert!(moved.blocked.x);
         assert!(!moved.blocked.z);
         assert!(
@@ -350,8 +521,13 @@ mod tests {
 
     #[test]
     fn a_ceiling_stops_a_jump_with_the_head_just_under_it() {
-        let tunnel = |block: IVec3| block.y < 0 || block.y >= 3;
-        let moved = move_and_collide(Vec3::new(0.5, 0.0, 0.5), Vec3::new(0.0, 3.0, 0.0), tunnel);
+        let tunnel = cubes(|block: IVec3| block.y < 0 || block.y >= 3);
+        let moved = move_and_collide(
+            Vec3::new(0.5, 0.0, 0.5),
+            Vec3::new(0.0, 3.0, 0.0),
+            tunnel,
+            false,
+        );
         assert!(close(
             moved.position.y,
             3.0 - config::HITBOX_HEIGHT - EPSILON
@@ -361,9 +537,9 @@ mod tests {
 
     #[test]
     fn starting_inside_solid_ground_moves_nothing() {
-        let everything = |_: IVec3| true;
+        let everything = cubes(|_: IVec3| true);
         let start = Vec3::new(0.5, 0.5, 0.5);
-        let moved = move_and_collide(start, Vec3::new(1.0, -1.0, 1.0), everything);
+        let moved = move_and_collide(start, Vec3::new(1.0, -1.0, 1.0), everything, false);
         assert!(moved.stuck);
         assert_eq!(moved.position, start);
     }
@@ -371,5 +547,102 @@ mod tests {
     #[test]
     fn standing_exactly_on_a_block_is_not_overlapping_it() {
         assert!(!overlaps_solid(Vec3::new(0.5, 0.0, 0.5), &ground));
+    }
+
+    /// Standing on the ground the usual hair above it, at `x`.
+    fn on_ground(x: f32) -> Vec3 {
+        Vec3::new(x, EPSILON, 0.5)
+    }
+
+    #[test]
+    fn standing_on_a_slab_rests_at_half_height() {
+        let slab = ground_with(IVec3::new(0, 0, 0), Block::Slab);
+        let moved = move_and_collide(
+            Vec3::new(0.5, 2.0, 0.5),
+            Vec3::new(0.0, -3.0, 0.0),
+            slab,
+            false,
+        );
+        assert!(
+            close(moved.position.y, 0.5 + EPSILON),
+            "{}",
+            moved.position.y
+        );
+    }
+
+    #[test]
+    fn walking_into_a_slab_steps_up_onto_it() {
+        let slab = ground_with(IVec3::new(2, 0, 0), Block::Slab);
+        let moved = move_and_collide(on_ground(1.0), Vec3::new(1.0, 0.0, 0.0), slab, true);
+        assert!(!moved.blocked.x);
+        assert!(close(moved.position.x, 2.0));
+        assert!(
+            close(moved.position.y, 0.5 + EPSILON),
+            "{}",
+            moved.position.y
+        );
+        assert!(close(moved.stepped, 0.5), "{}", moved.stepped);
+    }
+
+    #[test]
+    fn walking_into_a_slab_without_stepping_stops_against_it() {
+        let slab = ground_with(IVec3::new(2, 0, 0), Block::Slab);
+        let moved = move_and_collide(on_ground(1.0), Vec3::new(1.0, 0.0, 0.0), slab, false);
+        assert!(moved.blocked.x);
+        assert_eq!(moved.stepped, 0.0);
+    }
+
+    #[test]
+    fn a_full_block_is_too_tall_to_step_onto() {
+        let cube = ground_with(IVec3::new(2, 0, 0), Block::Solid);
+        let moved = move_and_collide(on_ground(1.0), Vec3::new(1.0, 0.0, 0.0), cube, true);
+        assert!(moved.blocked.x);
+        assert!(close(moved.position.x, 2.0 - HALF_WIDTH - EPSILON));
+        assert_eq!(moved.stepped, 0.0);
+    }
+
+    #[test]
+    fn a_stair_is_climbed_in_two_half_steps() {
+        let stair = ground_with(
+            IVec3::new(2, 0, 0),
+            Block::Stairs(crate::world::Facing::East),
+        );
+        // Onto the bottom half…
+        let first = move_and_collide(on_ground(1.0), Vec3::new(1.0, 0.0, 0.0), &stair, true);
+        assert!(
+            close(first.position.y, 0.5 + EPSILON),
+            "{}",
+            first.position.y
+        );
+        // …then onto the top half.
+        let second = move_and_collide(first.position, Vec3::new(0.8, 0.0, 0.0), &stair, true);
+        assert!(
+            close(second.position.y, 1.0 + EPSILON),
+            "{}",
+            second.position.y
+        );
+    }
+
+    #[test]
+    fn step_smoothing_never_lags_more_than_one_step() {
+        assert_eq!(lagged_after_step(0.0, 0.5), -0.5);
+        assert_eq!(lagged_after_step(-0.4, 0.5), -config::STEP_HEIGHT);
+    }
+
+    #[test]
+    fn stepping_needs_head_room() {
+        // A slab ahead with a ceiling right above it: no room to step up.
+        let low = |position: IVec3| {
+            if position == IVec3::new(2, 0, 0) {
+                Block::Slab.boxes()
+            } else if position.y == 2 {
+                Block::full_cube()
+            } else {
+                ground(position)
+            }
+        };
+        let moved = move_and_collide(on_ground(1.0), Vec3::new(1.0, 0.0, 0.0), low, true);
+        assert!(moved.blocked.x);
+        assert_eq!(moved.stepped, 0.0);
     }
 }

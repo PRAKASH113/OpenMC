@@ -21,6 +21,7 @@ use bevy::prelude::*;
 use bevy::render::mesh::{Indices, PrimitiveTopology};
 use binary_greedy_meshing as bgm;
 
+use super::partial_blocks::{Quads, push_partial_blocks, quad_indices};
 use crate::config::world as config;
 use crate::world::{Block, Chunk, ChunkPos, LoadedChunks};
 
@@ -39,34 +40,44 @@ const CS: usize = config::CHUNK_SIZE as usize;
 /// input with their boundary blocks (see [`write_neighbor_padding`]) — not
 /// for `chunk` itself, which the caller already has.
 ///
+/// Full cubes go through the greedy mesher; slabs, stairs and any other
+/// partial block are drawn box by box (`partial_blocks`) into the same mesh.
+///
 /// `None` when the chunk has nothing to draw: it is all air, or every face
 /// it has is hidden by its neighbours. The caller then spawns no entity for
 /// it at all, rather than one holding an empty mesh.
 pub(super) fn chunk_mesh(pos: ChunkPos, chunk: &Chunk, world: &LoadedChunks) -> Option<Mesh> {
     let mesher = greedy_quads(pos, chunk, world);
-    if mesher.quads.iter().all(Vec::is_empty) {
-        return None;
-    }
+    let mut quads = Quads::default();
 
-    let mut positions: Vec<[f32; 3]> = Vec::new();
-    let mut normals: Vec<[f32; 3]> = Vec::new();
-    let mut uvs: Vec<[f32; 2]> = Vec::new();
-
-    for (face_index, quads) in mesher.quads.iter().enumerate() {
+    for (face_index, face_quads) in mesher.quads.iter().enumerate() {
         let face = bgm::Face::from(face_index as u8);
         let normal = face.n().map(|component| component as f32);
 
-        for &quad in quads {
+        for &quad in face_quads {
             for vertex in face.vertices_packed(quad) {
                 let [x, y, z] = vertex.xyz();
-                positions.push([x as f32, y as f32, z as f32]);
-                normals.push(normal);
-                uvs.push([vertex.u() as f32, vertex.v() as f32]);
+                quads.positions.push([x as f32, y as f32, z as f32]);
+                quads.normals.push(normal);
+                quads.uvs.push([vertex.u() as f32, vertex.v() as f32]);
             }
         }
     }
+    let greedy = quads.count();
+    push_partial_blocks(pos, chunk, world, &mut quads);
+    if quads.count() == 0 {
+        return None;
+    }
 
-    let indices = bgm::indices(positions.len() / 4);
+    // The greedy mesher's own index pattern for its quads, then the same
+    // two-triangle pattern for the partial blocks' after them.
+    let mut indices = bgm::indices(greedy);
+    indices.extend(quad_indices((greedy * 4) as u32, quads.count() - greedy));
+    let Quads {
+        positions,
+        normals,
+        uvs,
+    } = quads;
 
     // `MAIN_WORLD` (the CPU-side copy Bevy keeps by default) is dropped:
     // nothing reads a chunk mesh back after it's uploaded, since collision
@@ -92,12 +103,14 @@ pub(super) fn chunk_mesh(pos: ChunkPos, chunk: &Chunk, world: &LoadedChunks) -> 
 /// is to run the mesher again. Debug builds only.
 #[cfg(debug_assertions)]
 pub(super) fn chunk_triangle_count(pos: ChunkPos, chunk: &Chunk, world: &LoadedChunks) -> u32 {
-    let quads: usize = greedy_quads(pos, chunk, world)
+    let greedy: usize = greedy_quads(pos, chunk, world)
         .quads
         .iter()
         .map(Vec::len)
         .sum();
-    (quads * 2) as u32
+    let mut partial = Quads::default();
+    push_partial_blocks(pos, chunk, world, &mut partial);
+    ((greedy + partial.count()) * 2) as u32
 }
 
 /// Runs the greedy mesher over the chunk at `pos` and returns it holding the
@@ -246,11 +259,12 @@ fn padded_index(px: usize, py: usize, pz: usize) -> usize {
 /// Maps a [`Block`] to the voxel id `binary_greedy_meshing` expects. `0`
 /// always means empty to the mesher, which is also [`Block`]'s own
 /// `Default`, so [`Block::Air`] and "unwritten" agree.
+///
+/// Only full cubes are anything to it. A slab or stair reads as empty here —
+/// so the cube faces beside it are drawn, since it doesn't fully hide them —
+/// and is drawn itself by `partial_blocks`.
 fn voxel_id(block: Block) -> u16 {
-    match block {
-        Block::Air => 0,
-        Block::Solid => 1,
-    }
+    if block.is_full() { 1 } else { 0 }
 }
 
 #[cfg(test)]

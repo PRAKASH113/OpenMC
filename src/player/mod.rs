@@ -4,22 +4,26 @@
 //! Owns the player entity — its model, where it starts, which way it's
 //! looking ([`LookAngles`]) — and what happens to it: the game mode it plays
 //! under (`game_mode`), the gravity and terrain collision that act on it
-//! (`physics`), and how its model moves (`animation`). What the keys *ask* for is read in [`crate::input`], which
-//! writes it into [`MovementIntent`]; how the camera follows lives in
-//! [`crate::camera`]. Both depend on this module, never the reverse.
+//! (`physics`), how its model is bound to its skeleton (`rig`), and how
+//! that skeleton moves (`animation`). What the keys *ask* for is read in
+//! [`crate::input`], which writes it into [`MovementIntent`]; how the camera
+//! follows lives in [`crate::camera`]. Both depend on this module, never the
+//! reverse.
 
 mod animation;
 #[cfg(debug_assertions)]
 mod debug;
+mod facing;
 mod game_mode;
 mod physics;
+mod rig;
 
 use bevy::prelude::*;
 
 pub(crate) use game_mode::ActiveGameMode;
 #[cfg(debug_assertions)]
 pub(crate) use game_mode::in_creative;
-pub(crate) use physics::Motion;
+pub(crate) use physics::{Motion, StepSmoothing};
 
 use crate::states::{GameState, InGameState};
 
@@ -78,8 +82,12 @@ pub(crate) struct PlayerPhysics;
 ///
 /// Exported from Blockbench, 2 blocks tall with its origin between the feet,
 /// and facing −Z — the same way Bevy's `Transform::forward` points, so it
-/// needs no rotation to face where the player is going. Checked from the
-/// file's own UVs, not assumed: the head's face texture is on its −Z side.
+/// needs no rotation to face where the player is going. Built facing north
+/// in Blockbench, which is −Z.
+///
+/// It holds six meshes cut into rings at the joints and a twelve-bone
+/// armature, but no skin weights: `rig` adds those when it loads. The
+/// editable source is the Blockbench project `Player.bbmodel`.
 const MODEL_PATH: &str = "models/player.glb";
 
 /// Where the player's feet start when a world loads.
@@ -105,14 +113,20 @@ impl Plugin for PlayerPlugin {
             .add_systems(OnExit(GameState::InGame), despawn_player)
             // `Playing` only: pausing freezes the player mid-air rather
             // than letting gravity carry on under the pause overlay.
-            .add_observer(animation::tag_limbs)
+            .add_observer(rig::rig_player_model)
             .add_systems(
                 Update,
                 (
                     physics::apply_physics.in_set(PlayerPhysics),
-                    // After physics, so the stride follows where the body
-                    // actually ended up this frame.
-                    animation::animate_walk.after(PlayerPhysics),
+                    // After physics, so the body turns toward where it
+                    // actually went, and the stride follows both.
+                    (
+                        physics::settle_step_smoothing,
+                        facing::turn_body,
+                        animation::animate_body,
+                    )
+                        .chain()
+                        .after(PlayerPhysics),
                 )
                     .run_if(in_state(InGameState::Playing)),
             );
@@ -130,9 +144,10 @@ fn spawn_player(mut commands: Commands, asset_server: Res<AssetServer>, mode: Re
         MovementIntent::default(),
         Flying(game_mode::starts_flying(mode.0)),
         physics::Motion::default(),
-        animation::WalkCycle::default(),
-        // Yaw only: the body turns to face where the player looks, but never
-        // tilts with it.
+        StepSmoothing::default(),
+        animation::Locomotion::default(),
+        // Starts facing where it looks. Yaw only: the body never tilts.
+        facing::BodyFacing::new(yaw),
         Transform::from_translation(SPAWN_POSITION).with_rotation(Quat::from_rotation_y(yaw)),
         WorldAssetRoot(asset_server.load(GltfAssetLabel::Scene(0).from_asset(MODEL_PATH))),
     ));

@@ -15,15 +15,14 @@ use crate::player::{LookAngles, Player};
 /// over — so it lives with the control that enforces it, not in config.
 const PITCH_LIMIT: f32 = FRAC_PI_2 - 0.01;
 
-/// Turns mouse movement into the player's look angles, and turns the player's
-/// body to match.
+/// Turns mouse movement into the player's look angles.
 ///
-/// Only yaw reaches the body: the model turns to face where the player looks
-/// but never tilts forward or back. Pitch only moves the camera, which
-/// `camera::follow` places from these same angles.
+/// Only the look: the camera orbits from these angles (`camera::follow`),
+/// and the body turns on its own terms (`player::facing`) — to face the way
+/// it moves, or to catch up when the head can't look far enough round.
 pub(super) fn look(
     mut motion: MessageReader<MouseMotion>,
-    mut player: Query<(&mut Transform, &mut LookAngles), With<Player>>,
+    mut player: Query<&mut LookAngles, With<Player>>,
 ) {
     // Several motion events can arrive in one frame; only their sum matters.
     // Summing first means one angle update and one quaternion rebuild per
@@ -36,12 +35,11 @@ pub(super) fn look(
         return;
     }
 
-    let Ok((mut transform, mut angles)) = player.single_mut() else {
+    let Ok(mut angles) = player.single_mut() else {
         return;
     };
 
     *angles = apply_look(*angles, delta);
-    transform.rotation = Quat::from_rotation_y(angles.yaw);
 }
 
 /// Applies one frame's mouse `delta` to `angles`, clamping pitch to

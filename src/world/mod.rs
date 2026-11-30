@@ -30,13 +30,16 @@ mod chunk;
 #[cfg(debug_assertions)]
 mod debug;
 mod generation;
+mod playground;
 
 use std::collections::HashMap;
 
 use bevy::prelude::*;
 use bevy::tasks::{AsyncComputeTaskPool, Task, block_on, poll_once};
 
-pub(crate) use block::Block;
+#[cfg(test)]
+pub(crate) use block::Facing;
+pub(crate) use block::{Block, BlockBox};
 pub(crate) use chunk::{Chunk, ChunkPos};
 
 // Aliased: inside `crate::world`, a bare `world::` would read as this module
@@ -75,32 +78,38 @@ impl LoadedChunks {
         self.chunks.get(&pos)
     }
 
-    /// Whether the block at integer world coordinate `block` stops the player,
-    /// for collision.
+    /// The collision boxes of the block at integer world coordinate `block`,
+    /// in its own unit cube.
     ///
     /// Three cases, not two:
     /// - **Outside the world's vertical extent** (above
-    ///   `CHUNKS_ABOVE_SEA_LEVEL` or below `CHUNKS_BELOW_SEA_LEVEL`): not
-    ///   solid. Those chunks are never generated, and the space above the
-    ///   world's top has to be flyable.
-    /// - **Inside it but not loaded yet**: solid. Generation is async, so a
-    ///   player can reach a chunk before its data exists. Treating it as a
-    ///   wall means they wait for it instead of falling through ground that
+    ///   `CHUNKS_ABOVE_SEA_LEVEL` or below `CHUNKS_BELOW_SEA_LEVEL`): none.
+    ///   Those chunks are never generated, and the space above the world's
+    ///   top has to be flyable.
+    /// - **Inside it but not loaded yet**: a full cube. Generation is async,
+    ///   so a player can reach a chunk before its data exists. Treating it as
+    ///   a wall means they wait for it instead of falling through ground that
     ///   hasn't arrived.
-    /// - **Loaded**: whatever the block actually is.
-    pub(crate) fn is_solid(&self, block: IVec3) -> bool {
+    /// - **Loaded**: whatever the block's shape actually is.
+    pub(crate) fn collision_boxes(&self, block: IVec3) -> &'static [BlockBox] {
         let (chunk_pos, local) = ChunkPos::of_block(block);
         if !in_vertical_range(
             chunk_pos.y,
             config::CHUNKS_ABOVE_SEA_LEVEL,
             config::CHUNKS_BELOW_SEA_LEVEL,
         ) {
-            return false;
+            return &[];
         }
         match self.chunks.get(&chunk_pos) {
-            Some(chunk) => chunk.block(local) == Block::Solid,
-            None => true,
+            Some(chunk) => chunk.block(local).boxes(),
+            None => Block::full_cube(),
         }
+    }
+
+    /// The block at integer world coordinate `block`, if its chunk is loaded.
+    pub(crate) fn block(&self, block: IVec3) -> Option<Block> {
+        let (chunk_pos, local) = ChunkPos::of_block(block);
+        self.chunks.get(&chunk_pos).map(|chunk| chunk.block(local))
     }
 
     /// Every currently-loaded chunk's position, in no particular order.
@@ -318,10 +327,19 @@ fn load_chunks_around_player(
                 }
 
                 info!("world: queuing chunk {pos:?} for generation");
-                let task = pool.spawn(async move { generation::generate(pos) });
+                let task = pool.spawn(async move { generate(pos) });
                 pending.0.insert(pos, task);
             }
         }
+    }
+}
+
+/// Builds the chunk at `pos` for whichever world [`config::WORLD`] picks.
+/// Pure, so it runs on a background thread.
+fn generate(pos: ChunkPos) -> Chunk {
+    match config::WORLD {
+        config::WorldKind::Terrain => generation::generate(pos),
+        config::WorldKind::Playground => playground::generate(pos),
     }
 }
 
@@ -420,14 +438,21 @@ mod tests {
     }
 
     #[test]
-    fn an_unloaded_chunk_inside_the_world_counts_as_solid() {
-        assert!(LoadedChunks::default().is_solid(IVec3::ZERO));
+    fn an_unloaded_chunk_inside_the_world_counts_as_a_full_cube() {
+        assert_eq!(
+            LoadedChunks::default().collision_boxes(IVec3::ZERO),
+            Block::full_cube()
+        );
     }
 
     #[test]
-    fn above_the_worlds_top_is_never_solid() {
+    fn above_the_worlds_top_has_nothing_to_collide_with() {
         let top = (config::CHUNKS_ABOVE_SEA_LEVEL * config::CHUNK_SIZE) as i32;
-        assert!(!LoadedChunks::default().is_solid(IVec3::new(0, top, 0)));
+        assert!(
+            LoadedChunks::default()
+                .collision_boxes(IVec3::new(0, top, 0))
+                .is_empty()
+        );
     }
 
     #[test]
@@ -435,9 +460,19 @@ mod tests {
         let mut world = LoadedChunks::default();
         let mut chunk = Chunk::empty();
         chunk.set_block(UVec3::new(1, 2, 3), Block::Solid);
+        chunk.set_block(UVec3::new(4, 2, 3), Block::Slab);
         world.insert(pos(0, 0, 0), chunk);
 
-        assert!(world.is_solid(IVec3::new(1, 2, 3)));
-        assert!(!world.is_solid(IVec3::new(1, 3, 3)));
+        assert_eq!(
+            world.collision_boxes(IVec3::new(1, 2, 3)),
+            Block::full_cube()
+        );
+        assert!(world.collision_boxes(IVec3::new(1, 3, 3)).is_empty());
+        assert_eq!(
+            world.collision_boxes(IVec3::new(4, 2, 3)),
+            Block::Slab.boxes()
+        );
+        assert_eq!(world.block(IVec3::new(4, 2, 3)), Some(Block::Slab));
+        assert_eq!(world.block(IVec3::new(4, 2, 300)), None);
     }
 }

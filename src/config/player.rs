@@ -72,17 +72,36 @@ pub const RESET_SPRINT_ON_COLLISION: bool = true;
 
 // --------------------------------------------------------------- animation
 //
-// The walk is procedural: no animation file, just the legs and arms swung
-// on a sine wave from their hip and shoulder hinges, timed by how far the
-// body actually moves. See `player::animation`.
+// The body is animated procedurally: no animation file, just the model's
+// joints turned each frame from how the body is actually moving. A walk and
+// a run are timed by distance travelled and blend by speed; the stride turns
+// to follow the direction of travel, so walking backwards or sideways looks
+// it; and jumping, falling and landing each have a pose. See
+// `player::animation`.
 
-/// How far each leg swings forward and back from straight down at a walk,
-/// in degrees.
+// ---- walk
+
+/// How far each leg swings forward and back from the hip at a walk, in
+/// degrees.
 pub const LEG_SWING_DEGREES: f32 = 35.0;
 
-/// How far each arm swings at a walk, in degrees. A little less than the
-/// legs, the way arms follow rather than drive a stride.
+/// How far each arm swings from the shoulder at a walk, in degrees. A little
+/// less than the legs, the way arms follow rather than drive a stride.
 pub const ARM_SWING_DEGREES: f32 = 28.0;
+
+/// How far a knee folds at a walk, in degrees, at its deepest: as its leg
+/// swings forward, lifting the foot clear. It straightens again as the leg
+/// swings back.
+pub const KNEE_BEND_DEGREES: f32 = 45.0;
+
+/// How far an elbow folds at a walk, in degrees, at its deepest: as its arm
+/// swings forward. It never fully straightens while walking, which keeps the
+/// arms from looking stiff.
+pub const ELBOW_BEND_DEGREES: f32 = 30.0;
+
+/// How far the chest twists against the hips at a walk, in degrees: the
+/// shoulder over the back leg comes forward. Small, or it reads as a swagger.
+pub const CHEST_TWIST_DEGREES: f32 = 6.0;
 
 /// Blocks travelled per full stride: left leg forward, back, and forward
 /// again. Longer reads as slower, calmer steps for the same speed. At the
@@ -90,12 +109,128 @@ pub const ARM_SWING_DEGREES: f32 = 28.0;
 /// second.
 pub const STRIDE_LENGTH: f32 = 2.4;
 
-/// The largest the swing gets when moving faster than a walk, as a multiple
-/// of the walking swing. Sprinting reaches it; it stops a sprint from
-/// flinging the limbs past horizontal.
-pub const MAX_SWING_SCALE: f32 = 1.4;
-
-/// How quickly the swing fades in when the player starts moving and back to
-/// rest when they stop, jump, or take off. Higher is snappier. Roughly, the
-/// swing gets most of the way there in `1 / SWING_BLEND_RATE` seconds.
+/// How quickly the stride fades in when the player starts moving and back to
+/// rest when they stop, jump, or take off, and how quickly a walk turns into
+/// a run. Higher is snappier. Roughly, a change is mostly done in
+/// `1 / SWING_BLEND_RATE` seconds.
 pub const SWING_BLEND_RATE: f32 = 10.0;
+
+/// How far the lead leg steps out sideways when strafing, in degrees. Only
+/// the leg on the side being moved towards steps out; the other follows by
+/// lifting its knee, so the legs never cross through each other.
+pub const SIDE_STEP_DEGREES: f32 = 16.0;
+
+// ---- run
+
+/// The speed, in blocks per second, at which a walk starts turning into a
+/// run. Walking is 4.3.
+pub const RUN_START_SPEED: f32 = 6.0;
+
+/// The speed, in blocks per second, at which the gait is fully a run.
+/// Sprinting is 12.9.
+pub const RUN_FULL_SPEED: f32 = 10.0;
+
+/// How far each leg swings from the hip at a run, in degrees.
+pub const RUN_LEG_SWING_DEGREES: f32 = 55.0;
+
+/// How far each arm swings from the shoulder at a run, in degrees.
+pub const RUN_ARM_SWING_DEGREES: f32 = 50.0;
+
+/// How far a knee folds at a run, in degrees, at its deepest: the heel kicks
+/// up behind as the leg swings through.
+pub const RUN_KNEE_BEND_DEGREES: f32 = 100.0;
+
+/// How bent the knees stay through a run, in degrees, even on the leg
+/// carrying the weight.
+pub const RUN_KNEE_STANCE_DEGREES: f32 = 15.0;
+
+/// How bent the elbows are at a run, in degrees: close to a right angle,
+/// pumping with the shoulders.
+pub const RUN_ELBOW_BEND_DEGREES: f32 = 85.0;
+
+/// How far the body leans into a forward run, in degrees.
+pub const RUN_LEAN_DEGREES: f32 = 12.0;
+
+/// Blocks travelled per full stride at a run. Longer than the walk's
+/// [`STRIDE_LENGTH`], so a run covers ground with bigger steps, not just
+/// faster ones.
+pub const RUN_STRIDE_LENGTH: f32 = 4.2;
+
+/// How far the body bobs up as it leaves the ground between steps at a run,
+/// in blocks.
+pub const RUN_BOB: f32 = 0.05;
+
+// ---- jumping, falling, landing
+
+/// How quickly the body takes on, and drops, the jumping and falling pose.
+/// Same sense as [`SWING_BLEND_RATE`].
+pub const AIR_BLEND_RATE: f32 = 8.0;
+
+/// How far the knees tuck up while rising from a jump, in degrees.
+pub const JUMP_KNEE_TUCK_DEGREES: f32 = 55.0;
+
+/// How far the arms raise while rising from a jump, in degrees.
+pub const JUMP_ARM_RAISE_DEGREES: f32 = 35.0;
+
+/// How far the arms spread out to the sides while falling, in degrees, for
+/// balance.
+pub const FALL_ARM_SPREAD_DEGREES: f32 = 40.0;
+
+/// How deep a landing squat goes at its hardest, in blocks the hips drop.
+/// The knees and hips bend to keep the feet planted under the body.
+pub const LANDING_MAX_DROP: f32 = 0.22;
+
+/// The falling speed, in blocks per second, that gives the deepest landing.
+/// Softer landings squat less. A jump on flat ground lands at about 9.
+pub const LANDING_FULL_IMPACT_SPEED: f32 = 16.0;
+
+/// How long a landing squat takes to reach its deepest, in seconds. It
+/// recovers over about five times that.
+pub const LANDING_SQUAT_TIME: f32 = 0.07;
+
+// ---- facing and looking
+
+/// How fast the body turns to face the way it's moving, in degrees per
+/// second. Fast, so pressing a new direction turns the body almost at once.
+pub const BODY_TURN_RATE_DEGREES: f32 = 720.0;
+
+/// How fast the body turns on the spot, standing, when the head can't look
+/// far enough round, in degrees per second. Slower than turning while
+/// moving: it shuffles round in small steps.
+pub const TURN_IN_PLACE_RATE_DEGREES: f32 = 300.0;
+
+/// How far the head turns left or right from the chest, at most, in degrees.
+pub const HEAD_YAW_LIMIT_DEGREES: f32 = 70.0;
+
+/// How far the head tilts up or down, at most, in degrees.
+pub const HEAD_PITCH_LIMIT_DEGREES: f32 = 50.0;
+
+/// How far the chest twists to help the head look round, at most, in
+/// degrees. With [`HEAD_YAW_LIMIT_DEGREES`], this is how far round the body
+/// can look without turning.
+pub const CHEST_LOOK_DEGREES: f32 = 25.0;
+
+/// Standing, once the body starts turning on the spot, it keeps turning
+/// until the look is within this many degrees of straight ahead. Turning
+/// only to the edge of reach would leave the head at its limit, ready to
+/// trigger another turn at the slightest movement.
+pub const TURN_IN_PLACE_SETTLE_DEGREES: f32 = 15.0;
+
+/// How quickly the head and chest follow where the camera looks. Same sense
+/// as [`SWING_BLEND_RATE`].
+pub const LOOK_BLEND_RATE: f32 = 12.0;
+
+// ---- stepping up
+
+/// The tallest step the player walks straight onto without jumping, in
+/// blocks: a slab or a stair. A full block is a jump.
+pub const STEP_HEIGHT: f32 = 0.5;
+
+/// How quickly the body and camera catch up after stepping up, which moves
+/// the player's position at once. Higher is snappier. Same sense as
+/// [`SWING_BLEND_RATE`].
+pub const STEP_SMOOTHING_RATE: f32 = 14.0;
+
+/// How far the leading knee lifts to climb a step, in degrees, at the moment
+/// of stepping up. The hip lifts by half as much.
+pub const CLIMB_KNEE_LIFT_DEGREES: f32 = 60.0;

@@ -29,7 +29,7 @@ use bevy::prelude::*;
 use crate::config::input as controls;
 use crate::config::player as player_config;
 use crate::config::player::GameMode;
-use crate::player::{ActiveGameMode, Flying, Motion, MovementIntent, Player};
+use crate::player::{ActiveGameMode, Flying, LookAngles, Motion, MovementIntent, Player};
 
 /// Double-tapping any of these keys engages sprint.
 ///
@@ -71,7 +71,7 @@ pub(super) fn read_movement(
     keys: Res<ButtonInput<KeyCode>>,
     time: Res<Time>,
     mode: Res<ActiveGameMode>,
-    mut player: Query<(&Transform, &mut MovementIntent, &mut Flying, &Motion), With<Player>>,
+    mut player: Query<(&LookAngles, &mut MovementIntent, &mut Flying, &Motion), With<Player>>,
     mut gestures: Local<Gestures>,
 ) {
     // Standing still is the common case. It should cost six key lookups and
@@ -86,7 +86,7 @@ pub(super) fn read_movement(
         }
     }
 
-    let Ok((transform, mut intent, mut flying, motion)) = player.single_mut() else {
+    let Ok((angles, mut intent, mut flying, motion)) = player.single_mut() else {
         return;
     };
 
@@ -94,7 +94,7 @@ pub(super) fn read_movement(
 
     let double_tap = register_taps(&keys, time.elapsed_secs(), &mut gestures.last_tap);
     update_gestures(&keys, double_tap, mode.0, &mut flying, &mut gestures);
-    *intent = movement_intent(&keys, transform, flying.0, &gestures);
+    *intent = movement_intent(&keys, angles.yaw, flying.0, &gestures);
     gestures.moving = *intent != MovementIntent::default();
 }
 
@@ -204,17 +204,20 @@ fn update_sprint(
     }
 }
 
-/// What the held keys ask the player to do, given which way they face.
+/// What the held keys ask the player to do, given the look direction's
+/// `yaw`.
 ///
-/// The player's transform only ever rotates about Y (see `input::look`), so
-/// its `forward` and `right` are level: walking forward while looking down
-/// doesn't aim into the ground.
+/// Relative to where the player *looks*, the camera's direction, not where
+/// the body faces: `W` always walks away from the camera, and the body turns
+/// to follow (`player::facing`). Yaw alone, so forward and right are level:
+/// walking forward while looking down doesn't aim into the ground.
 fn movement_intent(
     keys: &ButtonInput<KeyCode>,
-    transform: &Transform,
+    yaw: f32,
     flying: bool,
     gestures: &Gestures,
 ) -> MovementIntent {
+    let facing = Transform::from_rotation(Quat::from_rotation_y(yaw));
     let strafe = axis(keys, controls::RIGHT, controls::LEFT);
     let forward = axis(keys, controls::FORWARD, controls::BACKWARD);
     let sprint = if gestures.sprinting {
@@ -227,11 +230,10 @@ fn movement_intent(
         let rise = axis(keys, controls::UP, controls::DOWN);
         // `normalize_or_zero`, not `normalize`: normalising a zero vector
         // gives NaN, and a NaN position is unrecoverable.
-        let velocity =
-            (*transform.right() * strafe + Vec3::Y * rise + *transform.forward() * forward)
-                .normalize_or_zero()
-                * controls::FLY_SPEED
-                * sprint;
+        let velocity = (*facing.right() * strafe + Vec3::Y * rise + *facing.forward() * forward)
+            .normalize_or_zero()
+            * controls::FLY_SPEED
+            * sprint;
         let ascent = if gestures.fast_ascent && velocity.y > 0.0 {
             controls::FAST_ASCENT_MULTIPLIER
         } else {
@@ -243,7 +245,7 @@ fn movement_intent(
             jump: false,
         }
     } else {
-        let horizontal = (*transform.right() * strafe + *transform.forward() * forward)
+        let horizontal = (*facing.right() * strafe + *facing.forward() * forward)
             .normalize_or_zero()
             * controls::WALK_SPEED
             * sprint;
@@ -487,7 +489,7 @@ mod tests {
     fn on_foot_the_intent_is_level_at_walking_speed() {
         let intent = movement_intent(
             &held(&[controls::FORWARD]),
-            &Transform::IDENTITY,
+            0.0,
             false,
             &Gestures::default(),
         );
@@ -501,22 +503,17 @@ mod tests {
 
     #[test]
     fn pressing_up_on_foot_asks_for_a_jump() {
-        let intent = movement_intent(
-            &held(&[controls::UP]),
-            &Transform::IDENTITY,
-            false,
-            &Gestures::default(),
-        );
+        let intent = movement_intent(&held(&[controls::UP]), 0.0, false, &Gestures::default());
         assert!(intent.jump);
     }
 
     #[test]
     fn fast_ascent_doubles_the_climb() {
         let keys = held(&[controls::UP]);
-        let normal = movement_intent(&keys, &Transform::IDENTITY, true, &Gestures::default());
+        let normal = movement_intent(&keys, 0.0, true, &Gestures::default());
         let fast = movement_intent(
             &keys,
-            &Transform::IDENTITY,
+            0.0,
             true,
             &Gestures {
                 fast_ascent: true,

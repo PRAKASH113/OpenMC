@@ -10,6 +10,7 @@
 mod debug;
 mod material;
 mod mesh;
+mod partial_blocks;
 
 use std::collections::{HashMap, HashSet};
 

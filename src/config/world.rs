@@ -4,6 +4,26 @@
 //! sized and laid out lives here so it can be found and tuned without reading
 //! the generation code.
 
+/// Which world is generated.
+///
+/// A settings-surface enum like [`crate::config::input::SprintMode`]: the
+/// choice lives here, and what each world looks like belongs to `world`.
+#[allow(dead_code)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WorldKind {
+    /// Rolling noise terrain: the real game world.
+    Terrain,
+    /// A flat test ground with slab steps, slab platforms, stairs and a
+    /// full-block ledge near the spawn point, for trying out climbing and
+    /// the animation that goes with it.
+    Playground,
+}
+
+/// Which [`WorldKind`] is generated. Change it here and rebuild; there's no
+/// in-game switch yet. One variant is always unconstructed, hence the
+/// `#[allow(dead_code)]` on the enum.
+pub const WORLD: WorldKind = WorldKind::Playground;
+
 /// Side length of a chunk in blocks, applied to all three axes (X, Y, Z).
 ///
 /// A chunk is always a cube: 32 × 32 × 32 blocks. Changing this value

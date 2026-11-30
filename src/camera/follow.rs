@@ -14,30 +14,44 @@ use super::WorldCamera;
 // Aliased: inside `crate::camera`, a bare `camera::` would read as this
 // module rather than `crate::config::camera`.
 use crate::config::camera as config;
-use crate::player::{LookAngles, Player};
+use crate::player::{LookAngles, Player, StepSmoothing};
+
+/// What the camera reads from the player: where it is, where it looks, and
+/// how far below that it's drawn just after a step up.
+type PlayerView = (
+    Ref<'static, Transform>,
+    Ref<'static, LookAngles>,
+    Ref<'static, StepSmoothing>,
+);
 
 /// Moves the world camera to its place behind the player.
 ///
 /// Skipped outright on any frame the player neither moved nor turned, which
 /// covers standing still and the whole of `Paused`: change detection on the
-/// player's transform and look angles, checked before the camera is touched.
+/// player's transform, look angles and step smoothing, checked before the
+/// camera is touched.
+///
+/// The camera follows the player as drawn, not the exact position: just
+/// after stepping up a slab or stair it sits the [`StepSmoothing`] lower,
+/// rising with the body instead of jumping.
 pub(super) fn follow_player(
-    player: Query<(Ref<Transform>, Ref<LookAngles>), With<Player>>,
+    player: Query<PlayerView, With<Player>>,
     // `Without<Player>` proves to Bevy the two queries never alias the same
     // `Transform`; without it the system fails to build.
     mut camera: Query<&mut Transform, (With<WorldCamera>, Without<Player>)>,
 ) {
-    let Ok((player_transform, angles)) = player.single() else {
+    let Ok((player_transform, angles, smoothing)) = player.single() else {
         return;
     };
-    if !player_transform.is_changed() && !angles.is_changed() {
+    if !player_transform.is_changed() && !angles.is_changed() && !smoothing.is_changed() {
         return;
     }
     let Ok(mut camera_transform) = camera.single_mut() else {
         return;
     };
 
-    *camera_transform = third_person_transform(player_transform.translation, &angles);
+    let drawn_at = player_transform.translation + Vec3::Y * smoothing.0;
+    *camera_transform = third_person_transform(drawn_at, &angles);
 }
 
 /// Where the camera goes for a player at `player_position` looking along

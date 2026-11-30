@@ -204,16 +204,48 @@ A unit test (`no_key_is_bound_to_two_actions`) fails if any two of the above sha
 | `HITBOX_WIDTH` | `0.6` (blocks) | Width of the player's collision box on both horizontal axes — narrower than the 1-block model, like Minecraft's 0.6 hitbox. |
 | `HITBOX_HEIGHT` | `1.9` (blocks) | Height of the collision box from the feet up — slightly under the model's 2 blocks. |
 | `RESET_SPRINT_ON_COLLISION` | `true` | Whether hitting a wall cancels a `SprintMode::DoubleTap` sprint already engaged. Only affects `DoubleTap`. |
-| `LEG_SWING_DEGREES` | `35.0` | How far each leg swings forward and back from straight down at a walk. |
-| `ARM_SWING_DEGREES` | `28.0` | How far each arm swings at a walk. |
+| `LEG_SWING_DEGREES` | `35.0` | How far each leg swings forward and back from the hip at a walk. |
+| `ARM_SWING_DEGREES` | `28.0` | How far each arm swings from the shoulder at a walk. |
+| `KNEE_BEND_DEGREES` | `45.0` | Deepest knee fold at a walk, as the leg swings forward. Straightens as it swings back. |
+| `ELBOW_BEND_DEGREES` | `30.0` | Deepest elbow fold at a walk, as the arm comes forward. Never fully straight while walking. |
+| `CHEST_TWIST_DEGREES` | `6.0` | How far the chest twists against the hips at a walk; the shoulder over the back leg leads. |
 | `STRIDE_LENGTH` | `2.4` (blocks) | Distance travelled per full stride (left leg forward, back, forward again). Longer reads as calmer steps. |
-| `MAX_SWING_SCALE` | `1.4` | The largest the swing gets when faster than a walk, as a multiple of the walking swing. Sprinting reaches it. |
-| `SWING_BLEND_RATE` | `10.0` (per second) | How quickly the swing fades in when moving starts and back to rest when it stops. Higher is snappier. |
+| `SWING_BLEND_RATE` | `10.0` (per second) | How quickly the stride fades in and out, and how quickly a walk turns into a run. Higher is snappier. |
+| `SIDE_STEP_DEGREES` | `16.0` | How far the leading leg steps out when strafing. |
+| `RUN_START_SPEED` | `6.0` (blocks/s) | Speed at which a walk starts turning into a run. Walking is 4.3. |
+| `RUN_FULL_SPEED` | `10.0` (blocks/s) | Speed at which the gait is fully a run. Sprinting is 12.9. |
+| `RUN_LEG_SWING_DEGREES` | `55.0` | Hip swing at a run. |
+| `RUN_ARM_SWING_DEGREES` | `50.0` | Shoulder swing at a run. |
+| `RUN_KNEE_BEND_DEGREES` | `100.0` | Deepest knee fold at a run: the heel kicks up behind. |
+| `RUN_KNEE_STANCE_DEGREES` | `15.0` | How bent the knees stay through a run, even under load. |
+| `RUN_ELBOW_BEND_DEGREES` | `85.0` | Elbow bend at a run, close to a right angle. |
+| `RUN_LEAN_DEGREES` | `12.0` | Forward lean into a forward run. |
+| `RUN_STRIDE_LENGTH` | `4.2` (blocks) | Distance per full stride at a run: bigger steps, not just faster ones. |
+| `RUN_BOB` | `0.05` (blocks) | How far the body bobs up between steps at a run. |
+| `AIR_BLEND_RATE` | `8.0` (per second) | How quickly the jumping and falling pose comes and goes. |
+| `JUMP_KNEE_TUCK_DEGREES` | `55.0` | How far the knees tuck rising from a jump. |
+| `JUMP_ARM_RAISE_DEGREES` | `35.0` | How far the arms lift rising from a jump. |
+| `FALL_ARM_SPREAD_DEGREES` | `40.0` | How far the arms spread out while falling. |
+| `LANDING_MAX_DROP` | `0.22` (blocks) | How far the hips drop in the hardest landing squat. |
+| `LANDING_FULL_IMPACT_SPEED` | `16.0` (blocks/s) | Fall speed that gives the deepest squat. A jump on flat ground lands at about 9. |
+| `LANDING_SQUAT_TIME` | `0.07` (s) | How long a landing squat takes to reach its deepest; it recovers over about five times that. |
+| `BODY_TURN_RATE_DEGREES` | `720.0` (°/s) | How fast the body turns to face the way it's moving. |
+| `TURN_IN_PLACE_RATE_DEGREES` | `300.0` (°/s) | How fast the body turns on the spot, standing, when the head can't look far enough round. |
+| `HEAD_YAW_LIMIT_DEGREES` | `70.0` | How far the head turns left or right, at most. |
+| `HEAD_PITCH_LIMIT_DEGREES` | `50.0` | How far the head tilts up or down, at most. |
+| `CHEST_LOOK_DEGREES` | `25.0` | How far the chest twists to help the head look round. With the head's limit, how far round the body looks before turning. |
+| `TURN_IN_PLACE_SETTLE_DEGREES` | `15.0` | A turn on the spot carries on until the look is this close to straight ahead. |
+| `LOOK_BLEND_RATE` | `12.0` (per second) | How quickly the head and chest follow the camera. |
+| `STEP_HEIGHT` | `0.5` (blocks) | The tallest step walked straight onto without jumping: a slab or a stair. |
+| `STEP_SMOOTHING_RATE` | `14.0` (per second) | How quickly the body and camera catch up after stepping up. |
+| `CLIMB_KNEE_LIFT_DEGREES` | `60.0` | How far the leading knee lifts onto a step; the hip lifts half as much. |
 
 ### `world.rs`
 
 | Constant | Value | What it does |
 | --- | --- | --- |
+| `WorldKind` (enum) | — | `Terrain` (the noise heightmap) or `Playground` (a flat test world with slab and stair structures). |
+| `WORLD` | `WorldKind::Playground` | Which world is generated. Back to `Terrain` for the real game. |
 | `CHUNK_SIZE` | `32` (blocks) | Side length of a chunk on all three axes. |
 | `RENDER_DISTANCE` | `6` (chunks) | Horizontal load radius around the player's chunk column, as a circle (by squared distance), not a bounding square. |
 | `CHUNKS_ABOVE_SEA_LEVEL` | `1` | Chunk layers above sea level (`y = 0` up to `y = CHUNKS_ABOVE_SEA_LEVEL - 1`). Set low while vertical loading is new; intended target `20`. |

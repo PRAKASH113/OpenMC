@@ -39,8 +39,13 @@ src/
 ├── player/                  # The player: its entity, model, game mode, physics, animation
 │   ├── mod.rs               #   Player, LookAngles, MovementIntent, Flying, PlayerPlugin
 │   ├── game_mode.rs         #   Active mode, F4 toggle, in_creative run condition
-│   ├── physics.rs           #   Gravity, jumping, terrain collision, tests
-│   ├── animation.rs         #   Procedural walk: limb swing from distance moved, tests
+│   ├── physics.rs           #   Gravity, jumping, collision with block shapes, step-up, tests
+│   ├── facing.rs            #   Which way the body faces: toward movement, or turning on the spot, tests
+│   ├── rig.rs               #   Binds the model's meshes to its skeleton: skin weights, tests
+│   ├── animation/           #   Procedural animation: the stride, the air, the landing
+│   │   ├── mod.rs           #     The system: reads movement, writes joints
+│   │   ├── locomotion.rs    #     What the body is doing, frame to frame, tests
+│   │   └── pose.rs          #     Turning that into joint angles, tests
 │   └── debug.rs             #   F5 noclip toggle (debug builds only)
 ├── camera/                  # The camera entities, and the third-person follow
 │   ├── mod.rs               #   CameraPlugin: registers every camera
@@ -66,12 +71,14 @@ src/
 ├── world/                   # Voxel/chunk data: coordinates, storage, generation
 │   ├── mod.rs               #   LoadedChunks, ChunkLock, load/evict, tests
 │   ├── chunk.rs             #   ChunkPos (+ face_neighbors), Chunk (flat block array), tests
-│   ├── block.rs             #   The Block type
+│   ├── block.rs             #   The Block type and each block's shape (boxes), tests
 │   ├── generation.rs        #   ChunkPos -> Chunk, a noise heightmap, tests
+│   ├── playground.rs        #   The flat test world: slab and stair structures, tests
 │   └── debug.rs             #   Chunk-lock hotkey (debug builds only)
 ├── render/                  # Turning loaded chunks into what's on screen
 │   ├── mod.rs               #   RenderPlugin: spawns/despawns/re-meshes chunk meshes, the world light
-│   ├── mesh.rs              #   Chunk -> Mesh via binary_greedy_meshing, tests
+│   ├── mesh.rs              #   Chunk -> Mesh: full cubes via binary_greedy_meshing, tests
+│   ├── partial_blocks.rs    #   Slabs and stairs drawn box by box into the same mesh, tests
 │   ├── material.rs          #   The shared chunk material
 │   └── debug.rs             #   Wireframe/chunk-grid/sea-level toggles (debug builds only)
 ├── ui/                      # Shared interface pieces: the look, never the behaviour
@@ -336,9 +343,9 @@ and pitch in radians, stored rather than read back from a quaternion so they
 don't drift and pitch clamps cleanly), a `Transform` at its feet, and a
 `WorldAssetRoot` that loads `assets/models/player.glb`. In Bevy 0.19,
 `WorldAssetRoot` is the component formerly called `SceneRoot`. The model is
-a Blockbench export, 2 blocks tall with its origin between the feet. It
-already faces −Z, Bevy's forward, which was checked by reading which side of
-the head the face texture's UVs land on. It goes straight onto the player
+a Blockbench export, 2 blocks tall with its origin between the feet, built
+facing north in Blockbench, which is −Z: Bevy's forward. Its editable source
+is the Blockbench project `Player.bbmodel`. It goes straight onto the player
 entity with no rotation offset, and Bevy's glTF loader applies no coordinate
 conversion by default. It is spawned on entering `InGame` and despawned on
 leaving, at a fixed `SPAWN_POSITION` above the terrain band, looking toward
@@ -348,21 +355,89 @@ the world origin.
 chunk grid follows it. Both used to follow the camera. In third person, the
 camera can be in a different chunk from the body it's following.
 
-**`animation.rs`: the walk, made procedurally.** There is no animation
-file. The Blockbench model has a hinge node at each hip and shoulder
-(`LegL_pivot`, `LegR_pivot`, `ArmL_pivot`, `ArmR_pivot`). When the model
-finishes loading, an observer on Bevy's `WorldInstanceReady` tags those
-four nodes with a `Limb` component, and warns if it finds fewer than four.
-Each playing frame, after physics, `animate_walk` measures how far the
-body actually moved sideways and advances a `WalkCycle` on the player by
-that distance: one `config::player::STRIDE_LENGTH` is one full stride. The
-limbs swing on a sine of that phase — legs opposite each other, each arm
-opposite its own leg — scaled by a swing strength that eases toward the
-current speed (1 at a walk, up to `MAX_SWING_SCALE` sprinting) and toward
-0 when standing, jumping, falling or flying. Timing by distance rather than
-keys means walking into a wall leaves the legs still. Standing still with
-the swing already at rest returns before touching any limb, so their
-transforms aren't marked changed and propagation skips them.
+**`rig.rs`: one body that bends at the joints.** The model is six box
+meshes (`Torso`, `LegL`, `LegR`, `ArmL`, `ArmR`, and the head) cut into
+rings where they bend, plus an armature of twelve bones: `Pelvis` → `Spine`
+→ `Chest` → `Head`, the shoulders and elbows off `Chest`, the hips and
+knees off `Pelvis`. Every bone rests at no rotation. The file carries no
+skin weights; Blockbench's weight painting was skipped because the weights
+follow a rule. When the model loads, an observer on Bevy's
+`WorldInstanceReady` finds the bones inside the `armature` node, tags each
+with a `Joint`, and gives every mesh weights by height: a vertex between
+two rings belongs wholly to that segment's bone, a vertex on a ring is
+split 50/50 between the bones above and below, and a limb's top ring is
+shared with the body bone it hangs from. `MESH_RIGS` writes that rule out
+per mesh, in model pixels. It then swaps each mesh for a skinned copy with
+a `SkinnedMesh` and bind poses. Bevy's skinning shader builds a vertex's
+position entirely from its joints and ignores the mesh's own transform, so
+each bind pose maps the mesh into its joint's rest space; both come from
+composing local transforms by hand, since the model was spawned that same
+frame and `GlobalTransform` hasn't caught up. The skinned meshes carry
+`NoFrustumCulling`: their rest-pose bounds stop fitting once the limbs move,
+and there's one player.
+
+**`animation/`: the body, animated procedurally.** There is no animation
+file. Each playing frame, after physics, `animate_body` measures how the
+body actually moved and steps a `Locomotion` on the player
+(`locomotion.rs`), which `pose.rs` turns into joint angles. Three layers add
+together, each scaled by its own weight, so they blend without special
+cases:
+
+- **The stride.** Phase advances by distance travelled, one stride per
+  `STRIDE_LENGTH` at a walk and `RUN_STRIDE_LENGTH` at a run; the gait blends
+  from walk to run between `RUN_START_SPEED` and `RUN_FULL_SPEED`. A walk
+  swings the legs and arms opposite each other, folds each knee as its leg
+  swings through, and keeps a slight elbow bend. A run swings further, kicks
+  the heels up (`RUN_KNEE_BEND_DEGREES`), keeps the knees bent throughout,
+  holds the elbows near a right angle, leans in, and bobs. The swing follows
+  the direction of travel relative to where the body faces, eased so turning
+  doesn't snap: backwards is the same swing reversed, and sideways steps the
+  leading leg out while the other only lifts its knee, so the legs never
+  cross through each other.
+- **The air.** Off the ground and not flying, the pose follows vertical
+  speed: rising tucks the knees and lifts the arms, falling spreads the arms
+  and reaches the legs forward.
+- **The landing.** Touching down from a fall starts a squat whose depth
+  follows the fall speed (`LANDING_FULL_IMPACT_SPEED`), dipping over
+  `LANDING_SQUAT_TIME` and springing back. The hips tip forward by `θ` and
+  the knees back by `2θ`, so each foot stays planted directly under its hip
+  however deep the squat.
+
+Angles are about each bone's rest frame, which is the body's own because
+every bone rests at no rotation. The pelvis also moves: down for the squat,
+up for the run's bob, from the rest position `rig` recorded. Standing still
+on the ground or hovering in flight with everything settled returns before
+touching any joint, so their transforms aren't marked changed; falling never
+takes that shortcut, since the air pose has to fade in.
+
+Two more layers react to the body's surroundings. **The look**: the head,
+helped by a twist of the chest, turns toward where the camera looks, the
+shorter way round, eased by `LOOK_BLEND_RATE`. `look_target` splits the
+turn so head and chest reach `HEAD_YAW_LIMIT_DEGREES` and
+`CHEST_LOOK_DEGREES` together; the head also tilts with the camera up to
+`HEAD_PITCH_LIMIT_DEGREES`. While moving, a look further round than they
+reach falls back to straight ahead rather than staring back over a
+shoulder. **The climb**: just after stepping up a slab or stair, the body is
+drawn at its old height (`physics::StepSmoothing`) and rises as that eases
+out, with the leg mid-stride lifting its knee (`CLIMB_KNEE_LIFT_DEGREES`).
+Turning on the spot is counted as a short sideways walk, so the feet shuffle
+round with the body.
+
+Feet aren't placed individually on the blocks under them: the stride, the
+squat and the climb keep them roughly right, and true foot placement waits
+until there's terrain it would visibly fix.
+
+**`facing.rs`: the body's own facing.** The camera orbits freely from
+`LookAngles`; the body keeps a separate `BodyFacing`, written to its
+`Transform`. Movement keys are relative to the camera (`W` away from it), and
+while moving the body turns to face the way it's going at
+`BODY_TURN_RATE_DEGREES`. Standing, it stays put while the head and chest
+look round, and once the look is further round than they can reach it turns
+on the spot (`TURN_IN_PLACE_RATE_DEGREES`) until the look is within
+`TURN_IN_PLACE_SETTLE_DEGREES` of straight ahead — overshooting the edge of
+reach so it doesn't start another turn at the slightest mouse movement.
+Turning always takes the shorter way round. `next_facing` is a plain
+function, tested without an `App`.
 
 **`game_mode.rs`: two sets of rules.** `config::player::GameMode` has two
 variants, `Survival` and `Creative`. Those names are placeholders borrowed
@@ -392,27 +467,41 @@ moves by its `MovementIntent`:
 
 The player is a box, `HITBOX_WIDTH` by `HITBOX_HEIGHT`, standing on its
 `Transform`. It moves one axis at a time, vertical first, and an axis that
-would push it into a solid block stops flush against that block instead.
-That per-axis rule is what makes it slide along walls rather than sticking.
-Moves are split into steps of under one block, so a fast fall or a slow
-frame can't tunnel through a one-block floor. Solidity comes from
-`world::LoadedChunks::is_solid`, which covers three cases:
+would push it into something solid stops flush against the nearest box in
+the way. That per-axis rule is what makes it slide along walls rather than
+sticking. Moves are split into steps of under one block, so a fast fall or a
+slow frame can't tunnel through a one-block floor. Blocks aren't all cubes:
+each has a shape, a list of boxes (`world::Block::boxes` — a slab is the
+bottom half, a stair two halves), and collision tests against those. Shapes
+come from `world::LoadedChunks::collision_boxes`, which covers three cases:
 
-- **Outside the world's vertical extent:** air, so the space above the
+- **Outside the world's vertical extent:** nothing, so the space above the
   world's top stays flyable.
-- **An ungenerated chunk inside the world:** solid. Generation is async, so
-  the player waits for a chunk rather than falling through ground that
-  hasn't arrived. A player whose box already overlaps such a chunk is
+- **An ungenerated chunk inside the world:** a full cube. Generation is
+  async, so the player waits for a chunk rather than falling through ground
+  that hasn't arrived. A player whose box already overlaps such a chunk is
   "stuck" and doesn't move at all until it loads.
-- **A loaded block:** its actual contents.
+- **A loaded block:** its actual shape.
+
+**Stepping up.** On the ground and not flying, a horizontal move that hits
+something tries again lifted by `config::player::STEP_HEIGHT` (half a
+block), then settles back down onto what's there; if that ends higher than
+it started, the player has stepped up, so slabs and stairs are walked up at
+any speed while a full block still needs a jump. It needs head room, and
+never lifts more than the step. Physics moves the position up at once, so
+`StepSmoothing` records how far below it the body and camera should be
+drawn; `settle_step_smoothing` eases that back to zero at
+`STEP_SMOOTHING_RATE`, never lagging more than one step behind (sprinting up
+stairs steps faster than it eases), and both `animation` and
+`camera::follow` read it.
 
 `CollisionEnabled`, a resource, gates all of this at once — see
 `player::debug` below. Off, a frame's `MovementIntent` is applied to the
 `Transform` directly, with no block checks at all: noclip.
 
-The collision maths is plain functions over an "is this block solid"
-callback (`move_and_collide`, `move_axis`, `overlaps_solid`), unit-tested
-without a world. `Motion`, the physics state carried between frames, also
+The collision maths is plain functions over a "which boxes is this block"
+callback (`move_and_collide`, `move_axis`, `step_up`, `overlaps_solid`),
+unit-tested without a world. `Motion`, the physics state carried between frames, also
 tracks whether the *last* move was stopped by a wall — `x`/`z` only, never
 `y`, since landing blocks that axis every frame while walking on flat ground
 and must never read as a wall hit. `input::movement` reads that flag to
@@ -588,6 +677,21 @@ during window *creation*, where Bevy's own conversion covers for it.
 knows nothing about turning that data into anything on screen — that's
 `render/`'s job (below), and `world/` is written without depending on it,
 the same way `input/` doesn't know `player/` is coming.
+
+**Blocks and their shapes** (`block.rs`). A `Block` is air, a full cube
+(`Solid`), a `Slab` (the bottom half), or `Stairs` with a `Facing` (a bottom
+half plus a top half on the side it climbs toward). `Block::boxes` lists
+each one's boxes in its own unit cube; collision (`player::physics`) and the
+drawing of partial blocks (`render::partial_blocks`) both read that one
+list, so what's drawn is what's stood on. `Block::is_full` is what the
+greedy mesher and face culling treat as a cube.
+
+**Which world** (`config::world::WORLD`). `Terrain` is the noise heightmap
+(`generation.rs`). `Playground` (`playground.rs`) is a flat test ground with
+a slab lane, a stairs lane, a slab pyramid, a stair mound with a stair on
+each side, and a one-block ledge, laid out in front of the spawn point for
+trying climbing. Its layout is one function of a column's `(x, z)`, so it
+reads in one place. Both are pure and run on a background thread.
 
 **`Chunk`** (`chunk.rs`) is a cube of blocks, [`config::world::CHUNK_SIZE`]
 to a side, stored as one flat `Vec<Block>` indexed by a computed offset
