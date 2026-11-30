@@ -8,6 +8,7 @@
 use bevy::prelude::*;
 
 use crate::states::GameState;
+use crate::ui::{self, Activate, ButtonKind, theme};
 
 /// Dark wash over the world. The alpha is what makes the world readable
 /// behind it while still dimming it enough for the text to carry.
@@ -20,20 +21,14 @@ use crate::states::GameState;
 const OVERLAY: Color = Color::srgba(0.05, 0.03, 0.08, 0.5);
 const LABEL: &str = "Paused";
 
-const BUTTON_IDLE: Color = Color::srgb(0.40, 0.20, 0.20);
-const BUTTON_HOVERED: Color = Color::srgb(0.56, 0.28, 0.28);
-const BUTTON_PRESSED: Color = Color::srgb(0.42, 0.16, 0.16);
-
 /// Marks this screen's entities so they can be cleared on exit.
 #[derive(Component)]
 pub(crate) struct PausedScreen;
 
-/// The button that leaves the world for the menu.
+/// The button that leaves the world for the menu. Its look comes from
+/// [`crate::ui`]; this marker is only what pressing it does.
 #[derive(Component)]
 pub(crate) struct ExitButton;
-
-/// The Exit button, on a frame its [`Interaction`] changed.
-type ExitButtonChanged = (Changed<Interaction>, With<ExitButton>);
 
 /// Spawns the screen when the state is entered.
 pub(crate) fn spawn(mut commands: Commands) {
@@ -45,7 +40,7 @@ pub(crate) fn spawn(mut commands: Commands) {
             flex_direction: FlexDirection::Column,
             align_items: AlignItems::Center,
             justify_content: JustifyContent::Center,
-            row_gap: Val::Px(24.0),
+            row_gap: Val::Px(32.0),
             ..default()
         },
         BackgroundColor(OVERLAY),
@@ -53,31 +48,16 @@ pub(crate) fn spawn(mut commands: Commands) {
             (
                 Text::new(LABEL),
                 TextFont {
-                    font_size: FontSize::Px(64.0),
+                    font_size: FontSize::Px(theme::HEADING_SIZE),
                     ..default()
                 },
-                TextColor(Color::WHITE),
-            ),
-            (
-                ExitButton,
-                Button,
-                Node {
-                    width: Val::Px(200.0),
-                    height: Val::Px(64.0),
-                    align_items: AlignItems::Center,
-                    justify_content: JustifyContent::Center,
-                    ..default()
+                TextColor(theme::TEXT),
+                TextShadow {
+                    offset: Vec2::new(0.0, 4.0),
+                    color: theme::TEXT_SHADOW,
                 },
-                BackgroundColor(BUTTON_IDLE),
-                children![(
-                    Text::new("Exit"),
-                    TextFont {
-                        font_size: FontSize::Px(28.0),
-                        ..default()
-                    },
-                    TextColor(Color::WHITE),
-                )],
             ),
+            (ui::button("Exit", ButtonKind::Danger), ExitButton),
         ],
     ));
 }
@@ -89,26 +69,17 @@ pub(crate) fn despawn(mut commands: Commands, screens: Query<Entity, With<Paused
     }
 }
 
-/// Colours the Exit button for its current [`Interaction`], and leaves for
-/// [`GameState::Menu`] the frame it's clicked.
+/// Leaves for [`GameState::Menu`] when Exit is clicked. Colouring the
+/// button is `ui`'s job.
 ///
-/// `Changed<Interaction>` so this costs nothing on the far more common frame
-/// where the mouse isn't touching the button at all.
+/// An observer, so it runs only on a click; one on any other button is
+/// ignored, since that entity isn't the [`ExitButton`].
 pub(crate) fn handle_exit_button(
-    mut button: Query<(&Interaction, &mut BackgroundColor), ExitButtonChanged>,
+    activate: On<Activate>,
+    exit_buttons: Query<(), With<ExitButton>>,
     mut next: ResMut<NextState<GameState>>,
 ) {
-    let Ok((interaction, mut color)) = button.single_mut() else {
-        return;
-    };
-
-    *color = BackgroundColor(match interaction {
-        Interaction::Pressed => BUTTON_PRESSED,
-        Interaction::Hovered => BUTTON_HOVERED,
-        Interaction::None => BUTTON_IDLE,
-    });
-
-    if *interaction == Interaction::Pressed {
+    if exit_buttons.contains(activate.entity) {
         next.set(GameState::Menu);
     }
 }

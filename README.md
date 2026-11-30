@@ -8,7 +8,8 @@ playable voxel game while keeping the codebase clean enough that anyone can
 pick it up, understand it, and contribute.
 
 > **Status: early development.** The game currently has a loading screen, a
-> main menu, a pause screen, procedurally generated voxel terrain, and a
+> main menu (Play, plus a Settings screen that's a placeholder for now), a
+> pause screen with an Exit button, procedurally generated voxel terrain, and a
 > player with a third-person camera, gravity, and a Survival/Creative mode
 > switch. Block placing/breaking is next.
 
@@ -50,7 +51,7 @@ binary, use `cargo check`.
 | `Left Shift` `Left Shift`   | Land, while flying               |
 | Double-tap `W`/`A`/`S`/`D`  | Sprint                           |
 | `F4`                        | Switch Survival / Creative       |
-| `Esc`                       | Pause / resume                   |
+| `Esc`                       | Pause / resume; back, in menus   |
 | `F10`                       | Toggle borderless window         |
 | `F11`                       | Toggle fullscreen                |
 
@@ -70,7 +71,9 @@ src/
 ├── app/             # Wires every plugin together and runs the game
 ├── states/          # The state machine, and one folder per game state
 │   ├── loading/     #   Startup loading screen
-│   ├── menu/        #   Main menu
+│   ├── menu/        #   Main menu: shared backdrop, plus its sub-states
+│   │   ├── main/    #     Title screen: Play and Settings
+│   │   └── settings/ #    Settings screen (placeholder)
 │   └── ingame/      #   The game world
 │       └── paused/  #     Pause screen (a sub-state of in-game)
 ├── player/          # The player entity, model, game mode, gravity, collision
@@ -80,6 +83,7 @@ src/
 ├── window/          # Building the window, and F10/F11 at runtime
 ├── world/           # Voxel/chunk data: coordinates, storage, generation
 ├── render/          # Turning loaded chunks into what's on screen
+├── ui/              # Shared interface pieces: the button widget and theme
 └── utils/           # Small finished helpers with no domain of their own (logging)
 ```
 

@@ -11,8 +11,9 @@ use crate::input::GameInputPlugin;
 use crate::player::PlayerPlugin;
 use crate::render::RenderPlugin;
 use crate::states::GameStatePlugin;
+use crate::ui::GameUiPlugin;
 use crate::utils::log::log_plugin;
-use crate::window::{WindowControlPlugin, primary_window_plugin};
+use crate::window::{WindowControlPlugin, frame_limit, primary_window_plugin};
 use crate::world::WorldPlugin;
 
 /// Assembles the whole game.
@@ -73,12 +74,18 @@ impl Plugin for AppPlugin {
 
         app.add_plugins(default_plugins);
 
+        // The frame rate cap (`config::window::MAX_FPS`). The settings go in
+        // after the plugin, which inserts its own defaults when added.
+        app.add_plugins(bevy_framepace::FramepacePlugin)
+            .insert_resource(frame_limit());
+
         // Our domains. `GameStatePlugin` brings in every state itself, so
         // adding a state never touches this file — only `states/mod.rs`.
         // `WorldPlugin` before `RenderPlugin`: `render/` depends on `world/`
         // and never the reverse, so this list reads in the same direction.
         app.add_plugins((
             GameStatePlugin,
+            GameUiPlugin,
             PlayerPlugin,
             CameraPlugin,
             GameInputPlugin,

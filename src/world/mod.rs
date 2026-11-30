@@ -108,7 +108,11 @@ impl LoadedChunks {
     /// `render::debug`'s sea-level grid uses this to draw a marker per loaded
     /// chunk *column* — it needs to know what's loaded without caring about
     /// any chunk's actual block data, which `chunk` alone can't answer
-    /// without already knowing a position to ask about.
+    /// without already knowing a position to ask about. The debug window
+    /// counts loaded chunks with it.
+    ///
+    /// Debug builds only, since those two are its only users.
+    #[cfg(debug_assertions)]
     pub(crate) fn positions(&self) -> impl Iterator<Item = &ChunkPos> {
         self.chunks.keys()
     }

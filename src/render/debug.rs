@@ -18,6 +18,7 @@ use bevy::input::common_conditions::{input_just_pressed, input_pressed};
 use bevy::pbr::wireframe::WireframeConfig;
 use bevy::prelude::*;
 
+use super::mesh::chunk_triangle_count;
 use crate::camera::WorldCamera;
 use crate::config::debug as debug_config;
 use crate::config::debug::ChunkGridMode;
@@ -77,6 +78,31 @@ impl Default for SeaLevelLine {
     }
 }
 
+/// Whether chunk triangles are being counted right now.
+///
+/// Off unless something is showing the count: `ui::debug_window` switches
+/// it on while its panel is open and off when it closes. While off, nothing
+/// here runs and no chunk carries a [`ChunkTriangles`].
+#[derive(Resource, Default)]
+pub(crate) struct ChunkTriangleCounting(pub(crate) bool);
+
+/// How many triangles a chunk entity's current mesh has. Only present while
+/// [`ChunkTriangleCounting`] is on; `ui::debug_window` sums these.
+#[derive(Component, Clone, Copy)]
+pub(crate) struct ChunkTriangles(pub(crate) u32);
+
+/// How many already-uploaded chunks get counted per frame when counting is
+/// switched on. Each one costs a run of the mesher, so they're spread out
+/// rather than done in one frame.
+const BACKFILL_PER_FRAME: usize = 16;
+
+/// A chunk entity whose mesh was replaced since [`count_new_chunk_meshes`]
+/// last ran.
+type ChunkMeshChanged = (With<ChunkPos>, Changed<Mesh3d>);
+
+/// A chunk entity with a mesh but no triangle count yet.
+type ChunkUncounted = (With<Mesh3d>, Without<ChunkTriangles>);
+
 /// Registers every visual debugging feature, if testing tools are enabled.
 ///
 /// A plain `if` around registration, not a run condition on each system: with
@@ -89,6 +115,7 @@ pub(super) fn register(app: &mut App) {
     app.init_resource::<ChunkGrid>()
         .init_resource::<ChunkGridLock>()
         .init_resource::<SeaLevelLine>()
+        .init_resource::<ChunkTriangleCounting>()
         .add_systems(
             Startup,
             (
@@ -99,6 +126,16 @@ pub(super) fn register(app: &mut App) {
         .add_systems(
             Update,
             (
+                // After the meshes are built, and in this order, so a chunk
+                // counted cheaply by the first is not counted again the
+                // expensive way by the second.
+                (count_new_chunk_meshes, count_uploaded_chunk_meshes)
+                    .chain()
+                    .after(super::spawn_chunk_meshes)
+                    .run_if(counting_triangles),
+                forget_chunk_triangles.run_if(
+                    resource_changed::<ChunkTriangleCounting>.and_then(not(counting_triangles)),
+                ),
                 let_world_camera_see_gizmos,
                 // Every key here only works in Creative. What they've
                 // already switched on stays on in Survival; switch back to
@@ -120,14 +157,89 @@ pub(super) fn register(app: &mut App) {
                     toggle_sea_level_line.run_if(input_just_pressed(input::TOGGLE_SEA_LEVEL_LINE)),
                 )
                     .run_if(in_creative),
+                // Each skipped outright while its feature is switched off.
                 (
-                    apply_initial_chunk_grid_lock,
-                    draw_chunk_grid,
-                    draw_sea_level_marker,
+                    draw_chunk_grid.run_if(chunk_grid_shown),
+                    draw_sea_level_marker.run_if(sea_level_line_shown),
                 )
                     .run_if(in_state(GameState::InGame)),
             ),
         );
+
+    // Only scheduled at all when the setting asks for it.
+    if debug_config::CHUNK_GRID_INITIALLY_LOCKED {
+        app.add_systems(
+            Update,
+            apply_initial_chunk_grid_lock.run_if(in_state(GameState::InGame)),
+        );
+    }
+}
+
+/// Run condition: whether chunk triangles are being counted.
+fn counting_triangles(counting: Res<ChunkTriangleCounting>) -> bool {
+    counting.0
+}
+
+/// Run condition: whether the chunk grid is in a mode that draws anything.
+fn chunk_grid_shown(grid: Res<ChunkGrid>) -> bool {
+    grid.0 != ChunkGridMode::None
+}
+
+/// Run condition: whether the sea-level marker is switched on.
+fn sea_level_line_shown(visible: Res<SeaLevelLine>) -> bool {
+    visible.0
+}
+
+/// Counts the triangles of every chunk mesh built this frame, while its data
+/// is still readable — the cheap path, a division per mesh.
+///
+/// A mesh whose data has already been uploaded can't be read (chunk meshes
+/// are `RENDER_WORLD`-only). That is every chunk on the frame counting is
+/// switched on, since they all look changed to a system that hasn't run
+/// since. Those lose any count they had and are left for
+/// [`count_uploaded_chunk_meshes`].
+fn count_new_chunk_meshes(
+    mut commands: Commands,
+    meshes: Res<Assets<Mesh>>,
+    changed: Query<(Entity, &Mesh3d), ChunkMeshChanged>,
+) {
+    for (entity, mesh3d) in &changed {
+        let indices = meshes
+            .get(&mesh3d.0)
+            .and_then(|mesh| mesh.try_indices().ok());
+        let mut chunk = commands.entity(entity);
+        match indices {
+            Some(indices) => chunk.try_insert(ChunkTriangles((indices.len() / 3) as u32)),
+            None => chunk.try_remove::<ChunkTriangles>(),
+        };
+    }
+}
+
+/// Counts chunks whose mesh was uploaded before counting was switched on, a
+/// few per frame, by running the mesher again for the count alone.
+fn count_uploaded_chunk_meshes(
+    mut commands: Commands,
+    world: Res<LoadedChunks>,
+    uncounted: Query<(Entity, &ChunkPos), ChunkUncounted>,
+) {
+    for (entity, pos) in uncounted.iter().take(BACKFILL_PER_FRAME) {
+        let Some(chunk) = world.chunk(*pos) else {
+            // Unloaded this frame; its entity is about to go too.
+            continue;
+        };
+        let triangles = chunk_triangle_count(*pos, chunk, &world);
+        commands
+            .entity(entity)
+            .try_insert(ChunkTriangles(triangles));
+    }
+}
+
+/// Drops every count the frame counting is switched off, so none goes stale
+/// while nothing is keeping it up to date.
+fn forget_chunk_triangles(mut commands: Commands, counted: Query<Entity, With<ChunkTriangles>>) {
+    for entity in &counted {
+        commands.entity(entity).try_remove::<ChunkTriangles>();
+    }
 }
 
 /// The render layer gizmos draw on. Anything but `0`, which every camera and
@@ -212,7 +324,7 @@ fn apply_initial_chunk_grid_lock(
     mut applied: Local<bool>,
     player: Query<&Transform, With<Player>>,
 ) {
-    if *applied || !debug_config::CHUNK_GRID_INITIALLY_LOCKED {
+    if *applied {
         return;
     }
     let Ok(transform) = player.single() else {
@@ -249,10 +361,6 @@ fn draw_chunk_grid(
     lock: Res<ChunkGridLock>,
     player: Query<&Transform, With<Player>>,
 ) {
-    if grid.0 == ChunkGridMode::None {
-        return;
-    }
-
     let pos = match lock.0 {
         Some(locked) => locked,
         None => {
@@ -322,11 +430,7 @@ fn draw_chunk_grid(
 /// Deduplicated by `(x, z)`: every vertical layer of the same column would
 /// otherwise draw the identical pair of lines on top of each other, once
 /// per layer, for no visual difference.
-fn draw_sea_level_marker(mut gizmos: Gizmos, visible: Res<SeaLevelLine>, world: Res<LoadedChunks>) {
-    if !visible.0 {
-        return;
-    }
-
+fn draw_sea_level_marker(mut gizmos: Gizmos, world: Res<LoadedChunks>) {
     let size = world_config::CHUNK_SIZE as f32;
     let half = size / 2.0;
 

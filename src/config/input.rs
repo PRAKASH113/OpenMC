@@ -35,7 +35,9 @@ pub const DOWN: KeyCode = KeyCode::ShiftLeft;
 
 // -------------------------------------------------------------------- game
 
-/// Pause, and resume again from paused.
+/// Pause, and resume again from paused. In the menu, the same key backs out
+/// of the settings screen — the two never apply at the same moment, since
+/// pausing only exists inside a world.
 pub const PAUSE: KeyCode = KeyCode::Escape;
 
 /// Switch between the game modes (`config::player::GameMode`). F4, beside
@@ -111,23 +113,8 @@ pub const SPRINT_HOLD_KEY: KeyCode = KeyCode::ControlLeft;
 
 // ------------------------------------------------------------------- debug
 //
-// Two kinds of key here. The testing tools (F5–F9, and the modifier) only
-// work in Creative — see `config::player::GameMode`. The state jumps (1–3)
-// work in every mode: they stand in for a menu that doesn't exist yet, and
-// `3` is the only way into a world at all, so gating them on a mode that
-// only exists in-game would lock the player out.
-
-/// Jump straight to the loading state. Debug builds only.
-#[cfg(debug_assertions)]
-pub const DEBUG_GOTO_LOADING: KeyCode = KeyCode::Digit1;
-
-/// Jump straight to the menu. Debug builds only.
-#[cfg(debug_assertions)]
-pub const DEBUG_GOTO_MENU: KeyCode = KeyCode::Digit2;
-
-/// Jump straight into a world. Debug builds only.
-#[cfg(debug_assertions)]
-pub const DEBUG_GOTO_INGAME: KeyCode = KeyCode::Digit3;
+// The testing tools (F3, F5–F9, and the modifier). Debug builds only, and
+// they only work in Creative — see `config::player::GameMode`.
 
 /// Toggle chunk locking: freezes whichever chunks are currently loaded, so
 /// none unload and none newly load however far the player wanders. Testing
@@ -176,6 +163,14 @@ pub const TOGGLE_SEA_LEVEL_LINE: KeyCode = KeyCode::F6;
 #[cfg(debug_assertions)]
 pub const TOGGLE_COLLISION: KeyCode = KeyCode::F5;
 
+/// Open or close the debug window: a second window showing frame rate,
+/// loaded chunks, chunk-mesh triangles, and entity counts by kind. F3, where
+/// Minecraft keeps its own debug screen. Testing only — inert unless
+/// [`crate::config::debug::TESTING_TOOLS_ENABLED`] is `true`. See
+/// `ui::debug_window`.
+#[cfg(debug_assertions)]
+pub const TOGGLE_DEBUG_WINDOW: KeyCode = KeyCode::F3;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -206,15 +201,13 @@ mod tests {
         // broke `cargo test --release`.
         #[cfg(debug_assertions)]
         all.extend([
-            ("DEBUG_GOTO_LOADING", DEBUG_GOTO_LOADING),
-            ("DEBUG_GOTO_MENU", DEBUG_GOTO_MENU),
-            ("DEBUG_GOTO_INGAME", DEBUG_GOTO_INGAME),
             ("TOGGLE_CHUNK_LOCK", TOGGLE_CHUNK_LOCK),
             ("TOGGLE_WIREFRAME", TOGGLE_WIREFRAME),
             ("TOGGLE_CHUNK_GRID", TOGGLE_CHUNK_GRID),
             ("DEBUG_MODIFIER", DEBUG_MODIFIER),
             ("TOGGLE_SEA_LEVEL_LINE", TOGGLE_SEA_LEVEL_LINE),
             ("TOGGLE_COLLISION", TOGGLE_COLLISION),
+            ("TOGGLE_DEBUG_WINDOW", TOGGLE_DEBUG_WINDOW),
         ]);
 
         all

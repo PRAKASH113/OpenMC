@@ -1,10 +1,9 @@
 //! Testing-only toggles: switches that exist purely to help develop and
 //! debug the game, never real gameplay.
 //!
-//! Everything here is compiled out of release entirely, the same as
-//! [`crate::states::debug`]'s jump keys — a testing tool that could
-//! theoretically reach a shipped build is one that was never gated tightly
-//! enough.
+//! Everything here is compiled out of release entirely — a testing tool
+//! that could theoretically reach a shipped build is one that was never
+//! gated tightly enough.
 
 /// Master switch for every testing feature's hotkey — chunk locking
 /// (`world::debug`), and whatever joins it later.
@@ -102,3 +101,10 @@ pub const SEA_LEVEL_LINE_INITIALLY_VISIBLE: bool = false;
 /// re-enables collision regardless of this constant or the hotkey.
 #[cfg(debug_assertions)]
 pub const COLLISION_INITIALLY_DISABLED: bool = false;
+
+/// Whether the debug window (`ui::debug_window`) is open from the start,
+/// rather than needing [`crate::config::input::TOGGLE_DEBUG_WINDOW`] pressed
+/// first. Same `TESTING_TOOLS_ENABLED` reasoning as the other `_INITIALLY_*`
+/// constants here.
+#[cfg(debug_assertions)]
+pub const DEBUG_WINDOW_INITIALLY_OPEN: bool = false;

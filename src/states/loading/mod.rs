@@ -37,8 +37,8 @@ impl Plugin for LoadingPlugin {
 /// Leaves loading for the menu.
 ///
 /// There is nothing to load yet, so this fires on the first frame. It still
-/// matters: without it, a release build — which has no debug keys — would
-/// sit on the loading screen forever.
+/// matters: it is the only way out of this state, so without it the game
+/// would sit on the loading screen forever.
 fn finish(mut next: ResMut<NextState<GameState>>) {
     next.set(GameState::Menu);
 }

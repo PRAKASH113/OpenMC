@@ -38,21 +38,15 @@ const CS: usize = config::CHUNK_SIZE as usize;
 /// `world` is consulted for `pos`'s six face-adjacent neighbours, to pad the
 /// input with their boundary blocks (see [`write_neighbor_padding`]) — not
 /// for `chunk` itself, which the caller already has.
-pub(super) fn chunk_mesh(pos: ChunkPos, chunk: &Chunk, world: &LoadedChunks) -> Mesh {
-    let voxels = padded_voxels(pos, chunk, world);
-
-    // `fast_mesh` needs an opacity mask maintained alongside the voxel
-    // buffer, but is ~4x faster than the alternative (`mesh`, which derives
-    // it internally on every call) — worth the extra step for something
-    // rebuilt every time a chunk's neighbourhood changes. The transparency
-    // mask stays all-zero: `Block` has no transparent variant yet, so
-    // nothing is ever transparent, the same way the crate's own examples
-    // handle a purely-opaque voxel set.
-    let opaque_mask = bgm::compute_opaque_mask::<CS>(&voxels, &BTreeSet::new());
-    let trans_mask = vec![0u64; bgm::Mesher::<CS>::CS_P2].into_boxed_slice();
-
-    let mut mesher = bgm::Mesher::<CS>::new();
-    mesher.fast_mesh(&voxels, &opaque_mask, &trans_mask);
+///
+/// `None` when the chunk has nothing to draw: it is all air, or every face
+/// it has is hidden by its neighbours. The caller then spawns no entity for
+/// it at all, rather than one holding an empty mesh.
+pub(super) fn chunk_mesh(pos: ChunkPos, chunk: &Chunk, world: &LoadedChunks) -> Option<Mesh> {
+    let mesher = greedy_quads(pos, chunk, world);
+    if mesher.quads.iter().all(Vec::is_empty) {
+        return None;
+    }
 
     let mut positions: Vec<[f32; 3]> = Vec::new();
     let mut normals: Vec<[f32; 3]> = Vec::new();
@@ -78,14 +72,52 @@ pub(super) fn chunk_mesh(pos: ChunkPos, chunk: &Chunk, world: &LoadedChunks) -> 
     // nothing reads a chunk mesh back after it's uploaded, since collision
     // and picking don't exist yet, so keeping it around would just be a
     // second copy of every vertex sitting in RAM for no reader.
-    Mesh::new(
-        PrimitiveTopology::TriangleList,
-        RenderAssetUsages::RENDER_WORLD,
+    Some(
+        Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::RENDER_WORLD,
+        )
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs)
+        .with_inserted_indices(Indices::U32(indices)),
     )
-    .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
-    .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
-    .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs)
-    .with_inserted_indices(Indices::U32(indices))
+}
+
+/// How many triangles [`chunk_mesh`] would produce for this chunk, without
+/// building the mesh: two per merged quad.
+///
+/// For `render::debug`, which needs the count for a chunk whose mesh was
+/// already uploaded — that data can't be read back, so the only way to know
+/// is to run the mesher again. Debug builds only.
+#[cfg(debug_assertions)]
+pub(super) fn chunk_triangle_count(pos: ChunkPos, chunk: &Chunk, world: &LoadedChunks) -> u32 {
+    let quads: usize = greedy_quads(pos, chunk, world)
+        .quads
+        .iter()
+        .map(Vec::len)
+        .sum();
+    (quads * 2) as u32
+}
+
+/// Runs the greedy mesher over the chunk at `pos` and returns it holding the
+/// merged quads, one list per face direction.
+fn greedy_quads(pos: ChunkPos, chunk: &Chunk, world: &LoadedChunks) -> bgm::Mesher<CS> {
+    let voxels = padded_voxels(pos, chunk, world);
+
+    // `fast_mesh` needs an opacity mask maintained alongside the voxel
+    // buffer, but is ~4x faster than the alternative (`mesh`, which derives
+    // it internally on every call) — worth the extra step for something
+    // rebuilt every time a chunk's neighbourhood changes. The transparency
+    // mask stays all-zero: `Block` has no transparent variant yet, so
+    // nothing is ever transparent, the same way the crate's own examples
+    // handle a purely-opaque voxel set.
+    let opaque_mask = bgm::compute_opaque_mask::<CS>(&voxels, &BTreeSet::new());
+    let trans_mask = vec![0u64; bgm::Mesher::<CS>::CS_P2].into_boxed_slice();
+
+    let mut mesher = bgm::Mesher::<CS>::new();
+    mesher.fast_mesh(&voxels, &opaque_mask, &trans_mask);
+    mesher
 }
 
 /// Builds the padded voxel buffer `binary_greedy_meshing` needs: `chunk`'s
@@ -225,9 +257,11 @@ fn voxel_id(block: Block) -> u16 {
 mod tests {
     use super::*;
 
-    /// How many vertices `chunk_mesh` produced — 4 per emitted quad.
-    fn vertex_count(mesh: &Mesh) -> usize {
-        mesh.attribute(Mesh::ATTRIBUTE_POSITION)
+    /// How many vertices `chunk_mesh` produced — 4 per emitted quad, and
+    /// none when it produced no mesh at all.
+    fn vertex_count(mesh: &Option<Mesh>) -> usize {
+        mesh.as_ref()
+            .and_then(|mesh| mesh.attribute(Mesh::ATTRIBUTE_POSITION))
             .map(|attribute| attribute.len())
             .unwrap_or(0)
     }
@@ -239,11 +273,20 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_chunk_has_no_geometry() {
+    fn an_empty_chunk_has_no_mesh() {
         let pos = ChunkPos { x: 0, y: 0, z: 0 };
         let world = LoadedChunks::default();
-        let mesh = chunk_mesh(pos, &Chunk::empty(), &world);
-        assert_eq!(vertex_count(&mesh), 0);
+        assert!(chunk_mesh(pos, &Chunk::empty(), &world).is_none());
+    }
+
+    #[test]
+    fn a_solid_chunk_buried_on_every_side_has_no_mesh() {
+        let pos = ChunkPos { x: 0, y: 0, z: 0 };
+        let mut world = LoadedChunks::default();
+        for neighbor in pos.face_neighbors() {
+            world.insert(neighbor, solid_chunk());
+        }
+        assert!(chunk_mesh(pos, &solid_chunk(), &world).is_none());
     }
 
     #[test]

@@ -15,7 +15,7 @@ mod toggles;
 
 use bevy::window::{MonitorSelection, WindowMode};
 
-pub use setup::primary_window_plugin;
+pub use setup::{frame_limit, primary_window_plugin};
 pub use toggles::WindowControlPlugin;
 
 /// The fullscreen mode both halves use — the starting mode when

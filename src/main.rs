@@ -23,6 +23,7 @@ mod input;
 mod player;
 mod render;
 mod states;
+mod ui;
 mod utils;
 mod window;
 mod world;

@@ -17,9 +17,8 @@ impl Plugin for PausedPlugin {
     fn build(&self, app: &mut App) {
         app.add_systems(OnEnter(InGameState::Paused), screen::spawn)
             .add_systems(OnExit(InGameState::Paused), screen::despawn)
-            .add_systems(
-                Update,
-                screen::handle_exit_button.run_if(in_state(InGameState::Paused)),
-            );
+            // Not gated on the state: the button it answers to only exists
+            // while paused.
+            .add_observer(screen::handle_exit_button);
     }
 }

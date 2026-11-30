@@ -17,14 +17,19 @@ src/
 │   ├── mod.rs               #   run()
 │   └── plugin.rs            #   AppPlugin: the composition root
 ├── states/                  # The state machine and every state
-│   ├── mod.rs               #   GameState, InGameState, GameStatePlugin
-│   ├── debug.rs             #   Debug-build-only jump keys (compiled out of release)
+│   ├── mod.rs               #   GameState, InGameState, MenuState, GameStatePlugin
 │   ├── loading/             #   Boot loading (solid), exits to Menu
 │   │   ├── mod.rs
 │   │   └── screen.rs
-│   ├── menu/
+│   ├── menu/                #   The main menu
 │   │   ├── mod.rs
-│   │   └── screen.rs
+│   │   ├── backdrop.rs      #     Menu art + version line, behind every menu screen
+│   │   ├── main/            #     Sub-state: title, Play, Settings
+│   │   │   ├── mod.rs
+│   │   │   └── screen.rs
+│   │   └── settings/        #     Sub-state: settings panel (placeholder), Back
+│   │       ├── mod.rs
+│   │       └── screen.rs
 │   └── ingame/              #   A loaded world
 │       ├── mod.rs
 │       ├── pause.rs         #     Escape toggles Playing <-> Paused
@@ -68,6 +73,10 @@ src/
 │   ├── mesh.rs              #   Chunk -> Mesh via binary_greedy_meshing, tests
 │   ├── material.rs          #   The shared chunk material
 │   └── debug.rs             #   Wireframe/chunk-grid/sea-level toggles (debug builds only)
+├── ui/                      # Shared interface pieces: the look, never the behaviour
+│   ├── mod.rs               #   GameUiPlugin: keeps button colours in step with the mouse
+│   ├── button.rs            #   button(label, kind), ButtonKind, tests
+│   └── theme.rs             #   The palette and type sizes every screen shares
 └── utils/                   # Small, complete, unrelated-to-each-other pieces
     └── log.rs               #   Log filters
 ```
@@ -102,13 +111,17 @@ submodules, so the sibling style would pair each folder with a file and
 double the tree for no benefit — and because Bevy itself is written this way,
 which keeps our layout and the engine's readable as one.
 
-**Planned** domain modules, each registering its own Bevy `Plugin`: `ui/`
-(HUD, debug overlay). Block interaction, when it comes, belongs in
-`player/`. Reading movement *intent* from the keys stays in `input/`, and
+`ui/` exists for shared widgets and the palette (see Interface below), plus
+the debug window (`ui/debug_window/`, debug builds only — see
+[`DEBUG.md`](DEBUG.md)); the HUD is **planned** to live there too. Block
+interaction, when it comes, belongs in `player/`. Reading movement *intent* from the keys stays in `input/`, and
 `player/` owns what that intent does to a body in the world.
 Assets live in `assets/` at the crate root, which is where Bevy's asset
-server looks when run through `cargo run` — currently just
-`assets/models/player.glb`.
+server looks when run through `cargo run` — currently
+`assets/models/player.glb` and `assets/textures/ui/menu_background.png`.
+Running the `.exe` directly makes Bevy look beside the executable instead
+(`target/debug/assets/`), so assets go missing that way; `cargo run`, or
+setting `CARGO_MANIFEST_DIR` to the crate folder, finds them.
 
 ## Composition
 
@@ -145,33 +158,86 @@ outside a loaded world is unrepresentable rather than merely discouraged —
 there is no state to write to. No code guards this; the `#[source(...)]`
 attribute on the enum is the whole enforcement.
 
+`MenuState` (`Main` / `Settings`) is the second sub-state, of
+`GameState::Menu`, built the same way. Every visit to the menu starts on
+`Main`, and moving between its screens never leaves `Menu`.
+
 Each state has a matching module owning what it shows and what runs while it
 is active, registered against `OnEnter`/`OnExit` for its own variant, so
 adding behaviour to a state means working inside that state's folder and
-nowhere else. `paused/` keys off `InGameState::Paused` rather than a
-`GameState` variant.
+nowhere else. `paused/` keys off `InGameState::Paused`, and `main/` and
+`settings/` off `MenuState`, rather than a `GameState` variant.
 
-Only three places in the crate change state: `states::loading::finish`
-(`Loading -> Menu`), `states::ingame::pause::toggle` (Escape,
-`Playing <-> Paused`), and the debug jump keys below. Nothing transitions
-`Menu -> InGame` except the debug key yet — that waits for a real menu.
+These places in the crate change state:
+
+- `states::loading::finish` — `Loading -> Menu`.
+- `states::menu::main::screen::handle_actions` — Play (`Menu -> InGame`) and
+  Settings (`Main -> Settings`).
+- `states::menu::settings::screen` — Back, or Escape (`Settings -> Main`).
+- `states::ingame::pause::toggle` — Escape, `Playing <-> Paused`.
+- `states::ingame::paused::screen::handle_exit_button` — Exit,
+  `Paused -> Menu`.
 
 ### Screens
 
-`loading/` and `menu/` render a placeholder: a full-screen opaque colour with
-the state's name. `paused/` renders a *translucent* overlay, because the world
-is still loaded underneath and showing it is what distinguishes pausing from
-leaving. `ingame/` renders the 3D scene rather than a screen. Each owns its
-own marker component, so they are independent and meant to diverge
-completely as real content arrives.
+Each screen owns its layout and what its buttons do. How the buttons *look*
+comes from `ui/` (see Interface).
 
-Temporary pieces to delete later, both marked in the source:
+- **`loading/`** renders a placeholder: a full-screen opaque colour with the
+  state's name.
+- **`menu/`** owns a backdrop shared by every menu screen (`backdrop.rs`). It
+  shows the menu art (`assets/textures/ui/menu_background.png`), stretched to
+  fill the window and shown as-is with no tint, plus the version line from
+  `Cargo.toml` in the corner. It's spawned once for the whole of
+  `GameState::Menu` with `GlobalZIndex(-1)`, so it stays behind whichever
+  screen is in front however the two happen to be spawned. The art is loaded
+  once at `Startup` and held in a `MenuArt` resource. A handle nobody holds
+  gets freed, so loading it per visit would decode the whole image again on
+  every return to the menu, popping in late each time. A dusk gradient under
+  the image covers the moment before it has loaded.
+  - **`main/`** is the game's name (`config::window::TITLE`, so the menu and
+    the window can't disagree), a tagline, and Play over Settings.
+  - **`settings/`** is a panel saying there's nothing to change yet, since
+    every setting is still a compile-time constant. It has a Back button,
+    and Escape goes back too. It reuses `config::input::PAUSE`, since
+    pausing only exists in a world and this only in the menu.
+- **`paused/`** renders a *translucent* overlay with an Exit button. The
+  world is still loaded underneath, and showing it is what distinguishes
+  pausing from leaving.
+- **`ingame/`** renders the 3D scene rather than a screen.
 
-- `states::debug::jump_to_state` — keys `1`-`3` jump to `Loading`, `Menu`,
-  `InGame`. There is deliberately no key for `Paused`; it is only reachable
-  by pausing. Jumping to `Loading` bounces straight back to `Menu`, since
-  loading has nothing to wait for. Debug builds only.
-- The placeholder screens in `loading/` and `menu/`.
+Each screen has its own marker component, so the screens stay independent.
+
+One temporary piece to delete later, marked in the source: the placeholder
+screen in `loading/`.
+
+## Interface
+
+`ui/` owns what the interface *looks like*, and nothing about what it does.
+It never imports `states/`. A screen spawns `ui::button(label, kind)` together
+with its own marker component (`MainMenuAction`, `SettingsAction`,
+`ExitButton`) and reacts to that marker's `Interaction` itself. `ui`'s one
+system, `style_buttons`, recolours every button on `Changed<Interaction>` —
+fill by kind and interaction, and a border that lights up under the mouse —
+so a button on the menu and one over a paused world can't drift into two
+styles.
+
+`ButtonKind` names what a button *means*, not how it looks:
+
+- **`Primary`** is the one thing a screen is mostly for, like Play, in the
+  terrain's own green.
+- **`Secondary`** is moving around the menus: Settings, Back.
+- **`Danger`** is leaving something behind for good: Exit.
+
+The colour choice is the pure `colours(kind, interaction)`, tested so every
+kind looks different idle, hovered and pressed. `ui::theme` holds the shared
+palette and type sizes. They're interface details, not player preferences,
+so they stay out of `config/`.
+
+This is where the "each screen is self-contained" rule was amended (see
+`IMPROVEMENTS.md`, Reversals): screens still own their layout and actions,
+but four copies of the same button had made the widget the obvious thing to
+share.
 
 ## Cameras
 
@@ -291,8 +357,7 @@ world, and systems that never touch the player need it as a run condition.
 `in_creative` is that condition. Every testing-tool key (`world::debug`,
 `render::debug`, `player::debug`) carries it, so those keys do nothing in
 Survival. What they already turned on stays on until you're back in
-Creative to turn it off. The debug state-jump keys (`1`–`3`) are left
-alone, since `3` is still the only way into a world at all. Switching mode
+Creative to turn it off. Switching mode
 also resets flight (always off in Survival, and
 `config::player::CREATIVE_STARTS_FLYING` — default `false` — in Creative)
 and re-enables collision unconditionally, so leaving Creative with it

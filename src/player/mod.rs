@@ -15,7 +15,9 @@ mod physics;
 
 use bevy::prelude::*;
 
-pub(crate) use game_mode::{ActiveGameMode, in_creative};
+pub(crate) use game_mode::ActiveGameMode;
+#[cfg(debug_assertions)]
+pub(crate) use game_mode::in_creative;
 pub(crate) use physics::Motion;
 
 use crate::states::{GameState, InGameState};

@@ -125,7 +125,8 @@ patterns were chosen.
 | `HEIGHT` | `720` | Starting window height, logical pixels. |
 | `BORDERLESS` | `false` | Start without the OS title bar and border. Only the starting value — `F10` flips it at runtime. |
 | `FULLSCREEN` | `false` | Start in fullscreen. Only the starting value — `F11` flips it at runtime; leaving it restores `WIDTH` x `HEIGHT`. |
-| `PRESENT_MODE` | `PresentMode::AutoVsync` | How finished frames reach the display. `AutoVsync`/`AutoNoVsync` pick the best mode the driver supports; `Fifo`, `Mailbox`, `Immediate` force one specific mode. |
+| `PRESENT_MODE` | `PresentMode::AutoNoVsync` | How finished frames reach the display. `AutoVsync`/`AutoNoVsync` pick the best mode the driver supports; `Fifo`, `Mailbox`, `Immediate` force one specific mode. Vsync is off so the debug window shows the real frame rate; `AutoVsync` is the tear-free choice. |
+| `MAX_FPS` | `Some(120.0)` | Most frames drawn per second, or `None` for no cap. Applied through the `bevy_framepace` crate; with vsync on, the lower of this and the screen's refresh rate wins. |
 
 ### `input.rs`
 
@@ -172,15 +173,13 @@ Debug (`#[cfg(debug_assertions)]`, and testing-tool keys additionally gated by `
 
 | Constant | Value | What it does |
 | --- | --- | --- |
-| `DEBUG_GOTO_LOADING` | `1` | Jump straight to the loading state. |
-| `DEBUG_GOTO_MENU` | `2` | Jump straight to the menu. |
-| `DEBUG_GOTO_INGAME` | `3` | Jump straight into a world. The only way into a world at all right now, so not gated on `Creative`. |
 | `TOGGLE_CHUNK_LOCK` | `F9` | Freeze whichever chunks are currently loaded. See `world::debug`. |
 | `TOGGLE_WIREFRAME` | `F8` | Toggle wireframe rendering on every chunk mesh. See `render::debug`. |
 | `TOGGLE_CHUNK_GRID` | `F7` | Cycle the chunk-bounds grid around the player's chunk. See `render::debug`. |
 | `DEBUG_MODIFIER` | `Left Alt` | Held with `TOGGLE_CHUNK_GRID` to lock the grid instead of cycling it. |
 | `TOGGLE_SEA_LEVEL_LINE` | `F6` | Toggle the sea-level marker grid. See `render::debug`. |
 | `TOGGLE_COLLISION` | `F5` | Toggle the player's terrain collision (noclip). See `player::debug`. |
+| `TOGGLE_DEBUG_WINDOW` | `F3` | Open or close the debug window (FPS, chunks, triangles, entity counts by kind). See `ui::debug_window`. |
 
 A unit test (`no_key_is_bound_to_two_actions`) fails if any two of the above share a key.
 
@@ -234,5 +233,6 @@ A unit test (`no_key_is_bound_to_two_actions`) fails if any two of the above sha
 | `CHUNK_GRID_INITIALLY_LOCKED` | `false` | Whether the chunk-bounds grid starts locked to the player's spawn chunk, instead of needing `Alt+F7` first. |
 | `SEA_LEVEL_LINE_INITIALLY_VISIBLE` | `false` | Whether the sea-level marker is visible from the start, instead of needing `F6` first. |
 | `COLLISION_INITIALLY_DISABLED` | `false` | Whether the player passes through terrain from the start, instead of needing `F5` first. Always re-enabled on entering Survival regardless. |
+| `DEBUG_WINDOW_INITIALLY_OPEN` | `false` | Whether the debug window is open from the start, instead of needing `F3` first. |
 
 Every `_INITIALLY_*` constant above only takes effect while `TESTING_TOOLS_ENABLED` is also `true` — see "The two-gate debug pattern" above.

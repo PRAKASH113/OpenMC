@@ -1,19 +1,17 @@
 //! The game's states: the state machine, and one folder per state.
 //!
-//! [`GameState`] is where the player is. [`InGameState`] is what is
-//! happening inside a loaded world, and only exists while [`GameState`] is
-//! [`GameState::InGame`] — so "paused with no world loaded" is not a state
-//! the program can represent.
+//! [`GameState`] is where the player is. Each of its two sub-states only
+//! exists while its parent does: [`InGameState`] is what is happening inside
+//! a loaded world, and [`MenuState`] is which menu screen is showing. So
+//! "paused with no world loaded" or "on the settings screen outside the
+//! menu" are not states the program can represent.
 //!
 //! The folder layout mirrors that hierarchy. Each top-level state has a
 //! folder here, and a sub-state lives *inside* its parent's folder — which
-//! is why `paused/` is in `ingame/`. What a state shows and runs lives in
-//! its own folder, so adding behaviour to a state never means editing this
-//! file.
+//! is why `paused/` is in `ingame/`, and `main/` and `settings/` are in
+//! `menu/`. What a state shows and runs lives in its own folder, so adding
+//! behaviour to a state never means editing this file.
 
-// Debug-only tooling, compiled out of release builds entirely.
-#[cfg(debug_assertions)]
-mod debug;
 mod ingame;
 mod loading;
 mod menu;
@@ -57,10 +55,28 @@ pub enum InGameState {
     Paused,
 }
 
+/// Which screen of the main menu is showing.
+///
+/// A sub-state of [`GameState::Menu`], for the same reason [`InGameState`] is
+/// one of `InGame`: it only exists while the menu does. Moving between these
+/// never leaves `Menu`, so the menu's backdrop stays up while only the screen
+/// in front of it changes — and every visit to the menu starts back on
+/// [`MenuState::Main`].
+#[derive(SubStates, Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[source(GameState = GameState::Menu)]
+pub enum MenuState {
+    /// The title screen: Play and Settings.
+    #[default]
+    Main,
+    /// Settings, reached from [`MenuState::Main`] and back again.
+    Settings,
+}
+
 /// Installs the state machine and every state.
 ///
 /// Each state folder registers its own children in turn — `ingame` registers
-/// `paused` — so this lists only the top level.
+/// `paused`, `menu` registers `main` and `settings` — so this lists only the
+/// top level.
 pub struct GameStatePlugin;
 
 impl Plugin for GameStatePlugin {
@@ -69,20 +85,17 @@ impl Plugin for GameStatePlugin {
         // against these states' schedules.
         app.init_state::<GameState>()
             .add_sub_state::<InGameState>()
+            .add_sub_state::<MenuState>()
             .add_systems(
                 Update,
                 (
                     log_state_change::<GameState>,
                     log_state_change::<InGameState>,
+                    log_state_change::<MenuState>,
                 ),
             );
 
         app.add_plugins((LoadingPlugin, MenuPlugin, InGamePlugin));
-
-        // Debug-only, so a shipped build cannot teleport between states on
-        // a keypress. The whole `debug` module is compiled out of release.
-        #[cfg(debug_assertions)]
-        app.add_systems(Update, debug::jump_to_state);
     }
 }
 

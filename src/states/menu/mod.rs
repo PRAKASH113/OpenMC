@@ -1,23 +1,30 @@
-//! The main menu state.
+//! The main menu state, and the screens inside it.
 //!
-//! Everything this state owns lives in `menu/`.
+//! `menu/` owns the backdrop every menu screen sits on, spawned once for the
+//! whole of [`GameState::Menu`], and registers one folder per
+//! [`crate::states::MenuState`] — `main/` and `settings/` — the same way
+//! `ingame/` holds `paused/`. Switching screens swaps what's in front of the
+//! backdrop without tearing it down.
 
-mod screen;
+mod backdrop;
+mod main;
+mod settings;
 
 use bevy::prelude::*;
 
 use crate::states::GameState;
 
-/// Owns what the game shows and runs in the menu.
+use main::MainMenuPlugin;
+use settings::SettingsMenuPlugin;
+
+/// Owns the menu's backdrop and registers each of its screens.
 pub struct MenuPlugin;
 
 impl Plugin for MenuPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(OnEnter(GameState::Menu), screen::spawn)
-            .add_systems(OnExit(GameState::Menu), screen::despawn)
-            .add_systems(
-                Update,
-                screen::handle_play_button.run_if(in_state(GameState::Menu)),
-            );
+        app.add_plugins((MainMenuPlugin, SettingsMenuPlugin))
+            .add_systems(Startup, backdrop::load_art)
+            .add_systems(OnEnter(GameState::Menu), backdrop::spawn)
+            .add_systems(OnExit(GameState::Menu), backdrop::despawn);
     }
 }

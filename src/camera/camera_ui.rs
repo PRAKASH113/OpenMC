@@ -82,5 +82,10 @@ fn spawn_ui_camera(mut commands: Commands) {
         // actually alias, picks its own level.
         Msaa::Off,
         UiCamera,
+        // Said outright rather than left to Bevy's "highest order wins"
+        // guess, now that more cameras than these two can exist (the debug
+        // stats window has its own). Interface nodes that don't name a
+        // camera draw through this one.
+        IsDefaultUiCamera,
     ));
 }

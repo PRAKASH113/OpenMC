@@ -15,6 +15,8 @@ use std::collections::{HashMap, HashSet};
 
 use bevy::prelude::*;
 
+#[cfg(debug_assertions)]
+pub(crate) use debug::{ChunkTriangleCounting, ChunkTriangles};
 use material::{ChunkMaterial, build_chunk_material};
 use mesh::chunk_mesh;
 
@@ -28,6 +30,8 @@ use crate::world::{ChunkLoaded, ChunkPos, ChunkUnloaded, LoadedChunks};
 struct WorldLight;
 
 /// Maps a loaded chunk's position to the entity currently rendering it.
+/// A chunk with nothing to draw (all air, or fully buried) has no entity and
+/// no entry here.
 ///
 /// Lets [`despawn_chunk_meshes`] find the right entity for a `ChunkUnloaded`
 /// in one lookup rather than scanning every spawned chunk mesh.
@@ -94,6 +98,7 @@ fn spawn_chunk_meshes(
     mut entities: ResMut<ChunkEntities>,
     mut mesh_handles: Query<&mut Mesh3d>,
 ) {
+    // Every chunk that loaded this batch, whether or not it got an entity.
     let mut spawned = HashSet::new();
 
     for ChunkLoaded { pos } in loaded.read() {
@@ -103,18 +108,24 @@ fn spawn_chunk_meshes(
             // within the same frame it loaded. Nothing to mesh.
             continue;
         };
+        // Recorded even when there turns out to be nothing to draw: a solid
+        // chunk with no visible faces of its own still hides its neighbours'.
+        spawned.insert(*pos);
 
-        let mesh = meshes.add(chunk_mesh(*pos, chunk, &world));
+        let Some(mesh) = chunk_mesh(*pos, chunk, &world) else {
+            // Nothing to draw, so no entity. All-air chunks above the
+            // terrain are the common case.
+            continue;
+        };
         let entity = commands
             .spawn((
-                Mesh3d(mesh),
+                Mesh3d(meshes.add(mesh)),
                 MeshMaterial3d(material.0.clone()),
                 Transform::from_translation(pos.origin()),
                 *pos,
             ))
             .id();
         entities.0.insert(*pos, entity);
-        spawned.insert(*pos);
     }
 
     // Re-mesh every already-spawned neighbour this batch touches, each
@@ -140,13 +151,22 @@ fn spawn_chunk_meshes(
         else {
             // Not spawned, or not loaded: nothing to refresh. A neighbour
             // that loads later will pick this chunk up itself, the same way
-            // this one just did.
+            // this one just did. A loaded neighbour with no entity had
+            // nothing to draw, and a chunk loading next to it can only hide
+            // faces, never add one, so it still has nothing.
             continue;
         };
         let Ok(mut mesh3d) = mesh_handles.get_mut(neighbor_entity) else {
             continue;
         };
-        mesh3d.0 = meshes.add(chunk_mesh(neighbor_pos, neighbor_chunk, &world));
+        match chunk_mesh(neighbor_pos, neighbor_chunk, &world) {
+            Some(mesh) => mesh3d.0 = meshes.add(mesh),
+            None => {
+                // Its last visible faces were the ones this batch covered.
+                entities.0.remove(&neighbor_pos);
+                commands.entity(neighbor_entity).despawn();
+            }
+        }
     }
 }
 

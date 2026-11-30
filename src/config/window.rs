@@ -39,4 +39,13 @@ pub const FULLSCREEN: bool = false;
 /// something. `Fifo` (tear-free, one frame of latency), `Mailbox` (tear-free
 /// and low latency, burns frames and power) and `Immediate` (lowest latency,
 /// tears) force one specific mode and may be unsupported.
-pub const PRESENT_MODE: PresentMode = PresentMode::AutoVsync;
+pub const PRESENT_MODE: PresentMode = PresentMode::AutoNoVsync;
+
+/// The most frames per second the game draws, or `None` for no cap.
+///
+/// A cap keeps the CPU and GPU from running flat out all the time. On a
+/// laptop that matters: uncapped, the heat built up until the hardware
+/// slowed itself down, and the frame rate swung between roughly 45 and 115.
+/// It works with or without vsync; with vsync on, the screen's refresh rate
+/// is a cap of its own, and the lower of the two wins.
+pub const MAX_FPS: Option<f64> = Some(120.0);

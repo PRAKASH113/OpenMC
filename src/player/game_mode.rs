@@ -30,6 +30,10 @@ impl Default for ActiveGameMode {
 }
 
 /// Run condition: whether the game is in [`GameMode::Creative`].
+///
+/// Debug builds only: every testing-tool key is gated on it, and nothing
+/// else uses it, so a release build would only warn about it.
+#[cfg(debug_assertions)]
 pub(crate) fn in_creative(mode: Res<ActiveGameMode>) -> bool {
     mode.0 == GameMode::Creative
 }
