@@ -69,3 +69,33 @@ pub const HITBOX_HEIGHT: f32 = 1.9;
 /// since landing blocks that axis every frame while walking and must never
 /// cancel sprint on its own.
 pub const RESET_SPRINT_ON_COLLISION: bool = true;
+
+// --------------------------------------------------------------- animation
+//
+// The walk is procedural: no animation file, just the legs and arms swung
+// on a sine wave from their hip and shoulder hinges, timed by how far the
+// body actually moves. See `player::animation`.
+
+/// How far each leg swings forward and back from straight down at a walk,
+/// in degrees.
+pub const LEG_SWING_DEGREES: f32 = 35.0;
+
+/// How far each arm swings at a walk, in degrees. A little less than the
+/// legs, the way arms follow rather than drive a stride.
+pub const ARM_SWING_DEGREES: f32 = 28.0;
+
+/// Blocks travelled per full stride: left leg forward, back, and forward
+/// again. Longer reads as slower, calmer steps for the same speed. At the
+/// walking speed of 4.3 blocks per second, 2.4 is about 1.8 strides a
+/// second.
+pub const STRIDE_LENGTH: f32 = 2.4;
+
+/// The largest the swing gets when moving faster than a walk, as a multiple
+/// of the walking swing. Sprinting reaches it; it stops a sprint from
+/// flinging the limbs past horizontal.
+pub const MAX_SWING_SCALE: f32 = 1.4;
+
+/// How quickly the swing fades in when the player starts moving and back to
+/// rest when they stop, jump, or take off. Higher is snappier. Roughly, the
+/// swing gets most of the way there in `1 / SWING_BLEND_RATE` seconds.
+pub const SWING_BLEND_RATE: f32 = 10.0;

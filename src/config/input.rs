@@ -59,7 +59,7 @@ pub const TOGGLE_FULLSCREEN: KeyCode = KeyCode::F11;
 ///
 /// Raise for a twitchier feel. This is the setting most worth tuning
 /// against how it actually plays rather than reasoning about.
-pub const LOOK_SENSITIVITY: f32 = 0.002;
+pub const LOOK_SENSITIVITY: f32 = 0.004;
 
 /// Movement speed on foot, in blocks per second. Minecraft walks at about 4.3.
 pub const WALK_SPEED: f32 = 4.3;

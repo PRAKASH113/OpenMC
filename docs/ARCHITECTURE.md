@@ -36,10 +36,11 @@ src/
 │       └── paused/          #     Sub-state: lives inside its parent
 │           ├── mod.rs
 │           └── screen.rs
-├── player/                  # The player: its entity, model, game mode, and physics
+├── player/                  # The player: its entity, model, game mode, physics, animation
 │   ├── mod.rs               #   Player, LookAngles, MovementIntent, Flying, PlayerPlugin
 │   ├── game_mode.rs         #   Active mode, F4 toggle, in_creative run condition
 │   ├── physics.rs           #   Gravity, jumping, terrain collision, tests
+│   ├── animation.rs         #   Procedural walk: limb swing from distance moved, tests
 │   └── debug.rs             #   F5 noclip toggle (debug builds only)
 ├── camera/                  # The camera entities, and the third-person follow
 │   ├── mod.rs               #   CameraPlugin: registers every camera
@@ -346,6 +347,22 @@ the world origin.
 `world/` loads chunks around the player's position, and `render::debug`'s
 chunk grid follows it. Both used to follow the camera. In third person, the
 camera can be in a different chunk from the body it's following.
+
+**`animation.rs`: the walk, made procedurally.** There is no animation
+file. The Blockbench model has a hinge node at each hip and shoulder
+(`LegL_pivot`, `LegR_pivot`, `ArmL_pivot`, `ArmR_pivot`). When the model
+finishes loading, an observer on Bevy's `WorldInstanceReady` tags those
+four nodes with a `Limb` component, and warns if it finds fewer than four.
+Each playing frame, after physics, `animate_walk` measures how far the
+body actually moved sideways and advances a `WalkCycle` on the player by
+that distance: one `config::player::STRIDE_LENGTH` is one full stride. The
+limbs swing on a sine of that phase — legs opposite each other, each arm
+opposite its own leg — scaled by a swing strength that eases toward the
+current speed (1 at a walk, up to `MAX_SWING_SCALE` sprinting) and toward
+0 when standing, jumping, falling or flying. Timing by distance rather than
+keys means walking into a wall leaves the legs still. Standing still with
+the swing already at rest returns before touching any limb, so their
+transforms aren't marked changed and propagation skips them.
 
 **`game_mode.rs`: two sets of rules.** `config::player::GameMode` has two
 variants, `Survival` and `Creative`. Those names are placeholders borrowed

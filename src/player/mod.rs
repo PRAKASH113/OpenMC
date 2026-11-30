@@ -3,11 +3,12 @@
 //!
 //! Owns the player entity — its model, where it starts, which way it's
 //! looking ([`LookAngles`]) — and what happens to it: the game mode it plays
-//! under (`game_mode`) and the gravity and terrain collision that act on it
-//! (`physics`). What the keys *ask* for is read in [`crate::input`], which
+//! under (`game_mode`), the gravity and terrain collision that act on it
+//! (`physics`), and how its model moves (`animation`). What the keys *ask* for is read in [`crate::input`], which
 //! writes it into [`MovementIntent`]; how the camera follows lives in
 //! [`crate::camera`]. Both depend on this module, never the reverse.
 
+mod animation;
 #[cfg(debug_assertions)]
 mod debug;
 mod game_mode;
@@ -104,10 +105,15 @@ impl Plugin for PlayerPlugin {
             .add_systems(OnExit(GameState::InGame), despawn_player)
             // `Playing` only: pausing freezes the player mid-air rather
             // than letting gravity carry on under the pause overlay.
+            .add_observer(animation::tag_limbs)
             .add_systems(
                 Update,
-                physics::apply_physics
-                    .in_set(PlayerPhysics)
+                (
+                    physics::apply_physics.in_set(PlayerPhysics),
+                    // After physics, so the stride follows where the body
+                    // actually ended up this frame.
+                    animation::animate_walk.after(PlayerPhysics),
+                )
                     .run_if(in_state(InGameState::Playing)),
             );
     }
@@ -124,6 +130,7 @@ fn spawn_player(mut commands: Commands, asset_server: Res<AssetServer>, mode: Re
         MovementIntent::default(),
         Flying(game_mode::starts_flying(mode.0)),
         physics::Motion::default(),
+        animation::WalkCycle::default(),
         // Yaw only: the body turns to face where the player looks, but never
         // tilts with it.
         Transform::from_translation(SPAWN_POSITION).with_rotation(Quat::from_rotation_y(yaw)),

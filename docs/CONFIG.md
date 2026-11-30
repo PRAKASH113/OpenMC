@@ -204,6 +204,11 @@ A unit test (`no_key_is_bound_to_two_actions`) fails if any two of the above sha
 | `HITBOX_WIDTH` | `0.6` (blocks) | Width of the player's collision box on both horizontal axes — narrower than the 1-block model, like Minecraft's 0.6 hitbox. |
 | `HITBOX_HEIGHT` | `1.9` (blocks) | Height of the collision box from the feet up — slightly under the model's 2 blocks. |
 | `RESET_SPRINT_ON_COLLISION` | `true` | Whether hitting a wall cancels a `SprintMode::DoubleTap` sprint already engaged. Only affects `DoubleTap`. |
+| `LEG_SWING_DEGREES` | `35.0` | How far each leg swings forward and back from straight down at a walk. |
+| `ARM_SWING_DEGREES` | `28.0` | How far each arm swings at a walk. |
+| `STRIDE_LENGTH` | `2.4` (blocks) | Distance travelled per full stride (left leg forward, back, forward again). Longer reads as calmer steps. |
+| `MAX_SWING_SCALE` | `1.4` | The largest the swing gets when faster than a walk, as a multiple of the walking swing. Sprinting reaches it. |
+| `SWING_BLEND_RATE` | `10.0` (per second) | How quickly the swing fades in when moving starts and back to rest when it stops. Higher is snappier. |
 
 ### `world.rs`
 

@@ -37,6 +37,12 @@ impl Motion {
     pub(crate) fn horizontal_collision(&self) -> bool {
         self.horizontal_collision
     }
+
+    /// Whether the player is standing on something solid. Read by
+    /// `player::animation`, which only swings the legs on the ground.
+    pub(crate) fn grounded(&self) -> bool {
+        self.grounded
+    }
 }
 
 /// Whether terrain collision is currently in effect for the player.
