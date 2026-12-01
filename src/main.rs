@@ -22,6 +22,7 @@ mod config;
 mod input;
 mod player;
 mod render;
+mod sky;
 mod states;
 mod ui;
 mod utils;

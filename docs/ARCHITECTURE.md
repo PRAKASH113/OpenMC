@@ -24,7 +24,7 @@ src/
 │   ├── menu/                #   The main menu
 │   │   ├── mod.rs
 │   │   ├── backdrop.rs      #     Menu art + version line, behind every menu screen
-│   │   ├── main/            #     Sub-state: title, Play, Settings
+│   │   ├── main/            #     Sub-state: title, Play, Test World, Settings
 │   │   │   ├── mod.rs
 │   │   │   └── screen.rs
 │   │   └── settings/        #     Sub-state: settings panel (placeholder), Back
@@ -45,6 +45,9 @@ src/
 │   ├── animation/           #   Procedural animation: the stride, the air, the landing
 │   │   ├── mod.rs           #     The system: reads movement, writes joints
 │   │   ├── locomotion.rs    #     What the body is doing, frame to frame, tests
+│   │   ├── idle.rs          #     Standing still: breathing and occasional idle actions, tests
+│   │   ├── flight.rs        #     Flying (Creative): chest-pivot lean, knee, launch, bank, hover, tests
+│   │   ├── random.rs        #     A small seeded generator for animation choices, tests
 │   │   └── pose.rs          #     Turning that into joint angles, tests
 │   └── debug.rs             #   F5 noclip toggle (debug builds only)
 ├── camera/                  # The camera entities, and the third-person follow
@@ -63,6 +66,8 @@ src/
 │   ├── camera.rs            #   Field of view, third-person distance and pivot
 │   ├── player.rs            #   Game mode, gravity, jump, hitbox
 │   ├── world.rs             #   Chunk size, render distance, world height, terrain noise
+│   ├── sky.rs               #   Sky colours, sun direction, size, tilt, sunlight, fog
+│   ├── blocks.rs            #   Each block's colour, the water's colour and surface drop
 │   └── debug.rs             #   TESTING_TOOLS_ENABLED (debug builds only)
 ├── window/                  # Building the window, and changing it at runtime
 │   ├── mod.rs               #   Shared fullscreen mode
@@ -70,17 +75,24 @@ src/
 │   └── toggles.rs           #   F10/F11 at runtime
 ├── world/                   # Voxel/chunk data: coordinates, storage, generation
 │   ├── mod.rs               #   LoadedChunks, ChunkLock, load/evict, tests
-│   ├── chunk.rs             #   ChunkPos (+ face_neighbors), Chunk (flat block array), tests
+│   ├── chunk.rs             #   ChunkPos (+ face_neighbors), Chunk (uniform or flat array), tests
 │   ├── block.rs             #   The Block type and each block's shape (boxes), tests
-│   ├── generation.rs        #   ChunkPos -> Chunk, a noise heightmap, tests
+│   ├── generation.rs        #   A column of chunks from layered noise terrain, tests
 │   ├── playground.rs        #   The flat test world: slab and stair structures, tests
+│   ├── surface.rs           #   What a column is made of: grass, dirt, stone, sand, snow, water, tests
 │   └── debug.rs             #   Chunk-lock hotkey (debug builds only)
 ├── render/                  # Turning loaded chunks into what's on screen
-│   ├── mod.rs               #   RenderPlugin: spawns/despawns/re-meshes chunk meshes, the world light
+│   ├── mod.rs               #   RenderPlugin: spawns/despawns/re-meshes chunk meshes
 │   ├── mesh.rs              #   Chunk -> Mesh: full cubes via binary_greedy_meshing, tests
 │   ├── partial_blocks.rs    #   Slabs and stairs drawn box by box into the same mesh, tests
-│   ├── material.rs          #   The shared chunk material
+│   ├── palette.rs           #   Block -> mesher voxel id, and each id's colour, tests
+│   ├── water.rs             #   The see-through water surface mesh, tests
+│   ├── material.rs          #   The shared terrain and water materials
 │   └── debug.rs             #   Wireframe/chunk-grid/sea-level toggles (debug builds only)
+├── sky/                     # Everything above the world
+│   ├── mod.rs               #   SkyPlugin: SkyRoot kept on the camera
+│   ├── dome.rs              #   The sky sphere, gradient in vertex colours, tests
+│   └── sun.rs               #   The tilted cube sun and the sunlight, tests
 ├── ui/                      # Shared interface pieces: the look, never the behaviour
 │   ├── mod.rs               #   GameUiPlugin: keeps button colours in step with the mouse
 │   ├── button.rs            #   button(label, kind), ButtonKind, tests
@@ -204,7 +216,9 @@ comes from `ui/` (see Interface).
   every return to the menu, popping in late each time. A dusk gradient under
   the image covers the moment before it has loaded.
   - **`main/`** is the game's name (`config::window::TITLE`, so the menu and
-    the window can't disagree), a tagline, and Play over Settings.
+    the window can't disagree), a tagline, and three buttons: Play (the
+    generated world), Test World (the playground), and Settings. The two
+    world buttons set `world::ActiveWorld` before entering the game.
   - **`settings/`** is a panel saying there's nothing to change yet, since
     every setting is still a compile-time constant. It has a Back button,
     and Escape goes back too. It reuses `config::input::PAUSE`, since
@@ -317,6 +331,10 @@ frame and applies it to the player. One file per control:
   `update_sprint` takes its `SprintMode` as a parameter rather than reading
   `controls::SPRINT_MODE` directly, specifically so both modes are testable
   regardless of which one the constant currently selects.
+- **`attack.rs`** turns the attack button (left click,
+  `config::input::ATTACK`) into the player's `AttackIntent`: `pressed` the
+  frame it's clicked, `held` while it's down. Like `movement`, intent only —
+  the animation plays it as punches.
 - **`cursor.rs`** locks the mouse while playing, which only exists so looking
   works.
 
@@ -348,8 +366,10 @@ facing north in Blockbench, which is −Z: Bevy's forward. Its editable source
 is the Blockbench project `Player.bbmodel`. It goes straight onto the player
 entity with no rotation offset, and Bevy's glTF loader applies no coordinate
 conversion by default. It is spawned on entering `InGame` and despawned on
-leaving, at a fixed `SPAWN_POSITION` above the terrain band, looking toward
-the world origin.
+leaving, a block above the ground (`world::surface_height`) at
+`SPAWN_COLUMN`, looking level toward the world origin. Until the ground
+there has loaded it counts as solid, so the player waits in place, then
+drops onto it.
 
 `world/` loads chunks around the player's position, and `render::debug`'s
 chunk grid follows it. Both used to follow the camera. In third person, the
@@ -394,9 +414,12 @@ cases:
   doesn't snap: backwards is the same swing reversed, and sideways steps the
   leading leg out while the other only lifts its knee, so the legs never
   cross through each other.
-- **The air.** Off the ground and not flying, the pose follows vertical
-  speed: rising tucks the knees and lifts the arms, falling spreads the arms
-  and reaches the legs forward.
+- **The air.** Off the ground and not flying, rising tucks the knees and
+  lifts the arms, and falling reaches the legs forward, both following
+  vertical speed. The arms spread for balance by how far the body has fallen
+  since leaving the ground (`Locomotion::fallen`), between
+  `FALL_SPREAD_START_HEIGHT` and `FALL_SPREAD_FULL_HEIGHT`: a jump or a
+  one-block drop barely spreads them, a long fall all the way.
 - **The landing.** Touching down from a fall starts a squat whose depth
   follows the fall speed (`LANDING_FULL_IMPACT_SPEED`), dipping over
   `LANDING_SQUAT_TIME` and springing back. The hips tip forward by `θ` and
@@ -405,10 +428,56 @@ cases:
 
 Angles are about each bone's rest frame, which is the body's own because
 every bone rests at no rotation. The pelvis also moves: down for the squat,
-up for the run's bob, from the rest position `rig` recorded. Standing still
-on the ground or hovering in flight with everything settled returns before
-touching any joint, so their transforms aren't marked changed; falling never
-takes that shortcut, since the air pose has to fade in.
+up for the run's bob, from the rest position `rig` recorded. Standing on the ground the body breathes, and flying it floats, so in
+practice the joints are written every frame; the early return for a body
+with every layer settled remains, but rarely applies.
+
+**A running jump** becomes a leap rather than the standing jump's tuck:
+taking off mid-stride records which leg was swinging forward, how hard it
+was striding and how much of a run it was (`locomotion::Leap`). In the air
+that leg reaches forward (`LEAP_HIP_DEGREES`), knee bent; the other trails
+with its heel kicked up (`LEAP_KNEE_DEGREES`); the arms stay opposite and a
+run keeps its lean. It's scaled by the take-off speed and fades with the air
+pose after landing, so the stride resumes without the body ever snapping
+straight. The standing jump's tuck gives way by as much as the leap shows.
+
+**Flying** (`flight.rs`, Creative). The whole body leans into its direction
+of travel, pivoting at the chest — the pelvis (the skeleton's root) tips and
+is shifted so the chest stays put, which swings the legs out behind — by
+`FLY_LEAN_DEGREES` at flying speed up to `FLY_SPRINT_LEAN_DEGREES` at
+sprint-flying speed, eased by `FLY_LEAN_RATE` so it swings round with some
+weight. Starting to move, with chance `FLY_KNEE_CHANCE` one knee bends: the
+one on the side it's heading toward, or a random one going straight; it
+straightens on stopping, and moving it to the other leg folds it away
+before the other bends. Flying down points the body head-first along its path —
+straight down is head-down (`path_tilt`) — arms swept back along the sides
+and legs together, fully at `FLY_DIVE_SPEED`. It needs room: no dive within
+`FLY_DIVE_MIN_HEIGHT` of the ground (`world::LoadedChunks::ground_below`,
+looked up only while flying), easing out over the three blocks above that,
+so the body arrives upright. Rising fast for `FLY_SOAR_AFTER_SECONDS` turns
+the launch into a soar: body straight, legs together, one fist overhead.
+Flying into a wall (`Motion::horizontal_collision`) clings to it — one hand
+flat on it, one foot planted, the free arm and leg loose, looking back over
+the free shoulder. Rising fast (`FLY_LAUNCH_SPEED`) strikes a launch
+pose — a knee pulled high, arms down and out, chest and head up. Turning
+banks into the turn (`FLY_BANK_DEGREES`). Hovering, the body floats up and
+down (`FLY_HOVER_SECONDS`, `FLY_HOVER_BOB`) with loose legs and arms a little
+out. The vertical rate comes from how far the body actually rose, since
+physics keeps no vertical speed in flight. Choices use `random.rs`, shared
+with the idle layer: xorshift, its seed scrambled so small seeds don't all
+start near zero.
+
+**Idling** (`idle.rs`). Standing still on the ground, an idle layer fades
+in: the chest rises and falls with each breath (`BREATH_SECONDS`,
+`BREATH_DEGREES`), and now and then the body does something — taps a foot,
+stretches and twists its back, looks at a hand or a foot, brushes off a
+shoulder, shrugs, sways side to side with its head tilted, or waves. They
+are kept occasional: after a random `IDLE_MIN_SECONDS` to `IDLE_MAX_SECONDS`
+standing still, an action plays only with chance `IDLE_ACTION_CHANCE` (else
+the body keeps standing and waits again), never the same one twice running.
+Each eases in and out, and moving fades the whole layer out, a half-played
+action with it. The choices come from a small xorshift generator carried in
+the state, seeded once from the clock, so a test can replay a seed exactly.
 
 Two more layers react to the body's surroundings. **The look**: the head,
 helped by a twist of the chest, turns toward where the camera looks, the
@@ -482,6 +551,38 @@ come from `world::LoadedChunks::collision_boxes`, which covers three cases:
   that hasn't arrived. A player whose box already overlaps such a chunk is
   "stuck" and doesn't move at all until it loads.
 - **A loaded block:** its actual shape.
+
+**Landing from flight.** Flying down onto the ground ends flight: the
+frame a downward move is stopped by something under the feet, `Flying`
+switches off and the player is grounded, so the walking animation takes
+over. Flying up into a ceiling doesn't. Landing out of flight is always soft:
+the squat is capped at `FLY_LANDING_MAX_IMPACT`, however fast the descent.
+
+**Sneaking.** On foot, holding the descend key (Left Shift) sneaks:
+`MovementIntent::sneak`, at `config::input::SNEAK_MULTIPLIER` of walking
+speed and never sprinting. The animation crouches (`SNEAK_DROP`, the hips
+and knees bent to keep the feet planted, the back hunched by
+`SNEAK_LEAN_DEGREES`, the head up). In flight the same key still descends.
+
+Crouched, the collision box is `CROUCHED_HITBOX_HEIGHT` (1.5) tall, so the
+player fits under lower gaps. Letting go of sneak under a ceiling too low to
+stand keeps the player crouched (`Motion::crouched`), at sneaking pace,
+until there's room. Sneaking on the ground never walks off a drop deeper
+than `SNEAK_EDGE_DEPTH`: physics cancels each horizontal axis that would
+leave the box with no ground under it (`hold_to_edges`), so the player stops
+at the edge and slides along it, while stepping down a slab still works.
+`physics::Crouch` eases how crouched the body looks (`SNEAK_BLEND_RATE`);
+the animation crouches by it and the camera pivot lowers by
+`SNEAK_CAMERA_DROP` times it.
+
+**Punching.** Left click throws one punch: a right cross, wound up, driven
+out with the body twisting in behind it (`PUNCH_TWIST_DEGREES`), then back
+(`PUNCH_CROSS_SECONDS`). Still holding the button when it ends chains into
+quicker jabs (`PUNCH_JAB_SECONDS`) alternating hands until it's let go; a
+click during a punch queues another full one. While punching both fists are
+up in guard. This is `animation::punch` — a layer that takes the arms over
+(`Pose::blend`) rather than adding to them, so the stride's arm swing
+doesn't fight it. Animation only: nothing is hit yet.
 
 **Stepping up.** On the ground and not flying, a horizontal move that hits
 something tries again lifted by `config::player::STEP_HEIGHT` (half a
@@ -596,9 +697,8 @@ does, with the behaviour that interprets it living in whichever module owns
 the feature.
 
 `config::world` holds chunk size and render distance, plus
-`CHUNKS_ABOVE_SEA_LEVEL`/`CHUNKS_BELOW_SEA_LEVEL` (now active, each set to
-`1` while vertical loading is new — see World's `mod.rs` paragraph) and the
-terrain-noise tuning constants `generation.rs` reads. All of it is read by
+`CHUNKS_ABOVE_SEA_LEVEL`/`CHUNKS_BELOW_SEA_LEVEL` (16 each), the terrain
+shape constants `generation.rs` reads, and `COLUMNS_LOADED_PER_FRAME`. All of it is read by
 `world/`; see the World section below.
 
 `config::player` holds `GameMode` and its starting value, gravity, jump
@@ -678,155 +778,140 @@ knows nothing about turning that data into anything on screen — that's
 `render/`'s job (below), and `world/` is written without depending on it,
 the same way `input/` doesn't know `player/` is coming.
 
-**Blocks and their shapes** (`block.rs`). A `Block` is air, a full cube
-(`Solid`), a `Slab` (the bottom half), or `Stairs` with a `Facing` (a bottom
-half plus a top half on the side it climbs toward). `Block::boxes` lists
-each one's boxes in its own unit cube; collision (`player::physics`) and the
-drawing of partial blocks (`render::partial_blocks`) both read that one
-list, so what's drawn is what's stood on. `Block::is_full` is what the
-greedy mesher and face culling treat as a cube.
+**Blocks and their shapes** (`block.rs`). A `Block` is air; a full cube —
+`Grass`, `Dirt`, `Stone`, `Sand` or `Snow`; `Water`; a `Slab` (the bottom
+half); or `Stairs` with a `Facing` (a bottom half plus a top half on the
+side it climbs toward). `Block::boxes` lists each one's boxes in its own
+unit cube; collision (`player::physics`) and the drawing of partial blocks
+(`render::partial_blocks`) both read that one list, so what's drawn is
+what's stood on. `Block::is_full` is what the greedy mesher and face
+culling treat as a cube. Water has no boxes — nothing to stand on, so the
+player sinks through it to the bottom (no swimming yet) — and isn't full,
+so the terrain mesher draws the ground beneath it; it's drawn on its own
+(`render::water`).
 
-**Which world** (`config::world::WORLD`). `Terrain` is the noise heightmap
-(`generation.rs`). `Playground` (`playground.rs`) is a flat test ground with
-a slab lane, a stairs lane, a slab pyramid, a stair mound with a stair on
-each side, and a one-block ledge, laid out in front of the spawn point for
-trying climbing. Its layout is one function of a column's `(x, z)`, so it
-reads in one place. Both are pure and run on a background thread.
+**What the ground is made of** (`surface.rs`). `generation.rs` decides how
+high each column is; `surface.rs` decides what it's made of, from that
+height and its slope (the climb per block across the column, measured
+neighbour to neighbour so a staircase slope doesn't flip from column to
+column). From the top down: water up to sea level wherever the ground is
+below it; a top block — sand at or below `BEACH_HEIGHT` (beaches and every
+seabed), snow above `SNOW_LINE`, bare stone on slopes of `CLIFF_SLOPE` or
+more and above `ROCK_LINE`, grass everywhere else; `SOIL_DEPTH` blocks of
+what goes under that (dirt under grass, sand under sand, stone under snow
+and stone); then stone. The snowline and rock line wander by up to
+`LINE_JITTER` blocks from column to column (`jitter`, a cheap integer
+hash), so they're ragged rather than level. A column's chunks wholly in
+stone, air or open water are stored uniform (`chunks_from_columns`).
 
-**`Chunk`** (`chunk.rs`) is a cube of blocks, [`config::world::CHUNK_SIZE`]
-to a side, stored as one flat `Vec<Block>` indexed by a computed offset
-rather than a nested `Vec<Vec<Vec<Block>>>` — one contiguous allocation, and
-the layout `render/`'s mesher walks. **`ChunkPos`**, also in `chunk.rs`, is a
-chunk coordinate (one unit = `CHUNK_SIZE` blocks) kept as its own type rather
-than a bare `IVec3`, so a chunk coordinate and a block coordinate can never
-be passed to the wrong place by mistake — and a `Component`, since `render/`
-tags each chunk's mesh entity with the position it renders.
-`ChunkPos::containing` finds the chunk holding a world-space position by
-floor division, not truncation, which would misplace negative coordinates at
-the origin; `ChunkPos::origin` is the reverse, the chunk's corner in world
-space, which is where `render/` places its mesh entity. `ChunkPos::face_neighbors`
-returns the six chunks sharing a face with this one, in no particular
-order — `render/` uses it both to find which neighbours' padding to read
-when meshing and which already-spawned neighbours need re-meshing when a new
-chunk arrives. All three are unit-tested.
+**Which world** (`world::ActiveWorld`, a `WorldKind` the title screen sets:
+Play for `Terrain`, Test World for `Playground`; read as each column is
+queued, and handed to the generation task). `Terrain` is the generated
+world (`generation.rs`). `Playground` (`playground.rs`) is a flat test
+ground with a slab lane, a stairs lane, a slab pyramid, a stair mound with a
+stair on each side, and a one-block ledge, laid out in front of the spawn
+point for trying climbing. Its layout is one function of a column's
+`(x, z)`, so it reads in one place. Both are pure and run on a background
+thread.
 
-**`generation.rs`** turns a `ChunkPos` into a `Chunk`. It is a pure function
-(no ECS, no I/O), so it is directly unit-tested and, later, safe to move off
-the main thread without touching anything else. Terrain is a heightmap: each
-`(x, z)` column gets its own height from an [`noise::Fbm<Perlin>`] (fractal
-Brownian motion — several octaves of Perlin noise summed together, tuned by
-`config::world::TERRAIN_OCTAVES`/`_FREQUENCY`/`_PERSISTENCE`), everything
-below that height filled solid, everything above left air. The noise is
-sampled in *world* space (`ChunkPos::origin() + local (x, z)`), not
-chunk-local space — the reason neighbouring chunks' terrain lines up at the
-seam instead of each chunk looking like its own disconnected island.
-`config::world::TERRAIN_AMPLITUDE` bounds how far the surface can stray from
-sea level (absolute world height `0`) in either direction — the surface
-never rises above `TERRAIN_AMPLITUDE` or sinks below `-TERRAIN_AMPLITUDE`,
-regardless of how many chunk layers `CHUNKS_ABOVE_SEA_LEVEL`/
-`_BELOW_SEA_LEVEL` load. That bound is what makes most loaded chunks
-trivial: one entirely below the band is solid rock through and through
-(one bulk `fill_below_height`, no noise sampled at all); one entirely above
-it is solid air (`Chunk::empty()`, zero work). Only a chunk whose vertical
-range actually overlaps the band costs a noise sample per column, and even
-then the guaranteed-solid portion of *that* chunk (whatever falls below
-`-TERRAIN_AMPLITUDE`) is still bulk-filled rather than checked block by
-block — only the band a column's actual height might land in needs
-per-block placement. This keeps generation cheap as
-`CHUNKS_ABOVE_SEA_LEVEL`/`_BELOW_SEA_LEVEL` grow: most of a tall world sits
-entirely outside the terrain band and costs nothing to generate. Seven unit
-tests cover determinism (the same position always regenerates identically),
-that height actually varies across a chunk, that no column's height escapes
-`0..CHUNK_SIZE` within its own chunk, that two different positions produce
-different terrain, and the three trivial/overlapping-chunk shortcuts
-themselves.
+**The world is 32 chunks tall** — `CHUNKS_BELOW_SEA_LEVEL` (16) below sea
+level and `CHUNKS_ABOVE_SEA_LEVEL` (16) above, 1,024 blocks — and every
+column within `RENDER_DISTANCE` loads its whole height: about 113 columns,
+3,600 chunks. What keeps that cheap is that almost all of them are all air
+or all solid, and three things exploit it:
+
+1. **Storage.** A `Chunk` (`chunk.rs`) is either `Uniform(Block)` — one
+   block, no allocation — or `Dense`, one flat array of
+   [`config::world::CHUNK_SIZE`]³ blocks indexed `x` fastest, `y` slowest.
+   `Chunk::from_blocks` stores uniform when every block matches;
+   `set_block`/`fill_below_height` give a uniform chunk an array only when
+   it stops being uniform. Only the band the surface passes through is
+   dense: about 150 chunks' worth of memory, not 3,600. A chunk also
+   remembers whether it holds any slab or stair (`has_partial_blocks`), so
+   the block-by-block partial-block pass skips generated terrain outright.
+2. **Generation by column.** One background task builds a whole column
+   (`generate_column`), so its heightmap is worked out once, not once per
+   chunk. Chunks wholly below the column's lowest point are
+   `Chunk::filled(Solid)`, wholly above its highest `Chunk::empty()`;
+   only the few in between are built block by block.
+3. **Meshing only near the surface.** `render::mesh::nothing_to_draw`
+   skips the mesher for an all-air chunk, and for an all-solid one whose six
+   neighbours are all solid. An unloaded neighbour counts as solid
+   (`world::solid_when_unloaded`) — anywhere inside the world or below it,
+   never the open sky above its top — the same rule collision uses. So
+   buried chunks never mesh, and no wall is drawn against ground that's
+   still generating or past the render distance. Of 3,600 chunks, about 150
+   get a mesh.
+
+**`ChunkPos`**, also in `chunk.rs`, is a chunk coordinate (one unit =
+`CHUNK_SIZE` blocks) kept as its own type rather than a bare `IVec3`, so a
+chunk coordinate and a block coordinate can never be passed to the wrong
+place by mistake — and a `Component`, since `render/` tags each chunk's mesh
+entity with the position it renders. `ChunkPos::containing` finds the chunk
+holding a world-space position by floor division, not truncation, which
+would misplace negative coordinates at the origin; `ChunkPos::origin` is the
+chunk's corner in world space; `ChunkPos::face_neighbors` returns the six
+chunks sharing a face with this one.
+
+**`generation.rs`** is the terrain: a heightmap — each `(x, z)` column solid
+below its height, air above — built from several noise fields, each
+answering one question about a place:
+
+- **Continents** (`CONTINENT_FREQUENCY`, very broad): low ground or high?
+  Turned into a base height through `CONTINENT_HEIGHTS`, a curve of points
+  joined by straight lines, so plains are wide and coasts short slopes.
+- **Erosion** (`EROSION_FREQUENCY`, broad): worn flat or rugged? Rugged
+  inland ground is *mountainous*, a 0–1 weight.
+- **Mountains** (ridged multifractal, `MOUNTAIN_FREQUENCY`): sharp crests
+  and long spurs, up to `MOUNTAIN_HEIGHT`, times that weight.
+- **Hills** (`HILL_FREQUENCY`, `HILL_HEIGHT`): rolling ground, calmer under
+  mountains. **Detail** (`DETAIL_FREQUENCY`, `DETAIL_HEIGHT`): small bumps.
+- A **domain warp** (`WARP_FREQUENCY`, `WARP_STRENGTH`): every field but the
+  detail is read at a position pushed around by two more noises first,
+  which bends coasts and ridges into curves instead of noise's blobby,
+  grid-aligned look.
+
+fBm noise mostly stays within ±0.45, so each field is rescaled to about
+±1 (`spread`) before the curves and thresholds read it. Everything is
+sampled in world space, so neighbouring columns line up at the seam. The
+surface runs from about −64 to about 145; about 7% of the land is over 40
+blocks, in distinct ranges. All of it is pure (no ECS, no I/O) and
+unit-tested: determinism, the range staying inside the world, that both
+mountains and lowlands exist, one chunk per layer, and the uniform/dense
+split.
 
 **`LoadedChunks`** (in `mod.rs`) is a plain resource holding every generated
 chunk in a `HashMap<ChunkPos, Chunk>` — not one entity per chunk, because
 nothing about a chunk's data needs querying or despawning through the ECS;
 that's what the mesh entities `render/` spawns are for. Named `LoadedChunks`
 rather than `World`, deliberately: this file also glob-imports
-`bevy::prelude::*`, which exports Bevy's own ECS `World` type, and a second
-type of the same name in the same file is exactly the kind of thing that
-silently means two different things depending on where you're standing.
+`bevy::prelude::*`, which exports Bevy's own ECS `World` type.
 
-`load_chunks_around_player` runs every frame the game is `InGame`. It finds
-the player's current chunk *column* and, for every column within
-[`config::world::RENDER_DISTANCE`] of it, queues generation for every
-vertical layer that column should have — the column's entire height, from
-`CHUNKS_ABOVE_SEA_LEVEL` above sea level down to `CHUNKS_BELOW_SEA_LEVEL`
-below it, not just the layer the player happens to be standing on ("Option
-A": every in-range column loads its whole fixed-height extent, as opposed
-to a vertical radius around the player's own position, which was considered
-and rejected — it doesn't match a world whose height is meant to be a fixed
-property of the world, not of wherever the player is right now). It also
-drops every loaded or in-flight chunk that has fallen out of range —
-eviction runs first, so no map is ever briefly holding both an old and a
-new chunk in the same slot at the boundary.
+**Loading.** `load_chunks_around_player` does its work only on a frame the
+player crossed into another chunk column (`LoadCenter`); `Changed<Transform>`
+skips even that check while they stand still or the game is paused. Then it
+evicts every loaded chunk and in-flight column outside the radius — first,
+so no map briefly holds both — and queues a task for every missing column
+within it, nearest first. In range is `column_in_range`: a circle by squared
+distance, not the bounding square, whose corners are `radius * sqrt(2)`
+away and would load about 27% more for nothing. One function used by the
+queueing and both evictions, so they can't disagree at the boundary.
 
-Generation itself does not happen inline in this system — it only decides
-what's wanted and hands each newly-wanted position to a background task
-(see "Async generation" below); loading and unloading still fire
-`ChunkLoaded`/`ChunkUnloaded` as before, just from a different system.
+`apply_generated_columns` picks up finished tasks, at most
+`COLUMNS_LOADED_PER_FRAME` a frame: each column's chunks go into
+`LoadedChunks` with a `ChunkLoaded` each, and `render/` meshes them in the
+same frame on the main thread, so the cap is what spreads a loading burst
+over frames instead of one hitch. Entering a world loads all of it in about
+half a second. It isn't gated on the chunk lock: locking stops new work
+being requested, but work already dispatched still lands. Dropping a
+still-running task (evicted) cancels it. In-flight columns live in
+`PendingColumns` (`HashMap<IVec2, Task<Vec<Chunk>>>`).
 
-**In range** is two independent checks, both in `in_render_distance`: a
-horizontal circle (by squared distance) around the player's column, and
-`in_vertical_range` — whether a chunk's `y` falls inside the fixed
-`-CHUNKS_BELOW_SEA_LEVEL..CHUNKS_ABOVE_SEA_LEVEL` band. The horizontal
-circle, not the bounding square a radius suggests: a square's far corners
-are up to `radius * sqrt(2)` chunks away, about 27% more chunks loaded for
-the same nominal distance than a circle, and they'd pop in and out at an
-inconsistent distance depending on which way the player is moving. The
-vertical check is a fixed extent, not a radius — unlike the horizontal
-circle, it never shifts as the player moves up or down, since the world's
-height is meant to be constant regardless of where in it the player is
-standing. `in_render_distance` is the single source of truth for "is this
-chunk in range", used identically by the load loop, `LoadedChunks`'s
-eviction, and `PendingChunks`'s eviction, so none of the three can ever
-disagree at the boundary — which would otherwise be its own bug class (a
-chunk loaded by one rule and immediately evicted by a stricter one). Eight
-unit tests pin this shape down: the horizontal cases from before (including
-the diagonal-corner case that motivates the circle over the square), plus
-the vertical ones (independence from the player's own height, the sea-level
-boundary itself, the extent's edges, and that it scales correctly with
-`above`/`below`).
-
-On leaving `GameState::InGame`, `LoadedChunks` and `PendingChunks` are both
-reset to empty in one step rather than evicted chunk-by-chunk — re-entering
-generates fresh rather than reusing whatever was left over, and a task
-still running from the previous visit can't finish late and insert into the
-new session's map as if it belonged there. This does **not** fire
-`ChunkUnloaded` for each dropped chunk; see Render for why.
-
-**Async generation.** `generate` is a pure function (no ECS, no I/O — see
-`generation.rs`), so calling it costs nothing to move off the main thread:
-`load_chunks_around_player` spawns it on `bevy::tasks::AsyncComputeTaskPool`
-for each newly-wanted position and tracks the in-flight `Task<Chunk>` in
-`PendingChunks` (`HashMap<ChunkPos, Task<Chunk>>`, the same shape as
-`LoadedChunks` itself), keyed so the same chunk is never queued twice while
-one attempt is still running. A second system, `apply_generated_chunks`,
-polls every pending task once per frame (`block_on(poll_once(task))`),
-collects whichever have finished into a plain `Vec` first — removing an
-entry while still iterating the map it came from isn't possible in safe
-Rust, and polling an already-finished task a second time isn't part of a
-future's contract — then inserts each into `LoadedChunks` and fires
-`ChunkLoaded`, exactly as `load_chunks_around_player` used to do inline.
-`render/` needed zero changes for this: it reacts to the same message at
-the same point in the pipeline, indifferent to where the chunk data came
-from.
-
-The two systems deliberately have different run conditions.
-`load_chunks_around_player` keeps `chunk_loading_unlocked` and
-`Changed<Transform>` — deciding what's wanted still can't change unless the
-player moved. `apply_generated_chunks` only needs `in_state(InGame)`: a
-background task can finish on any frame, including one where the player is
-standing still, and it isn't gated on the chunk lock either — locking stops
-*new* work from being requested, but work already dispatched should still
-land when it finishes rather than being stranded in `PendingChunks` forever.
-Dropping a still-running `Task` (via `PendingChunks::retain`, driven by the
-same `in_render_distance` check as `LoadedChunks`'s own eviction) cancels
-it — there's no point letting a chunk finish generating for a position the
-player already left.
+On leaving `GameState::InGame`, `LoadedChunks`, `PendingColumns` and
+`LoadCenter` are reset in one step rather than evicted chunk by chunk, so
+re-entering generates fresh and a task from the last visit can't land in the
+new one. This does **not** fire `ChunkUnloaded` for each dropped chunk; see
+Render for why.
 
 **`debug.rs` (debug builds only) freezes loading for testing.** `ChunkLock`
 is a plain `bool` resource, defined unconditionally in `mod.rs` so
@@ -857,6 +942,50 @@ the hotkey itself only exists when testing tools are enabled. In release
 this is always `false`, unconditionally — there is no debug-only constant to
 read, and no real build should ever start frozen.
 
+## Sky
+
+`sky/` owns everything above the world: the sky's colour, the sun, and the
+sunlight the terrain is lit by. Its own domain because it's where the
+day/night cycle, seasons, and sky events (meteor showers, auroras) are going
+to go.
+
+It's built to cost next to nothing:
+
+- **The sky** (`dome.rs`) is a 24×16 sphere of `SKY_RADIUS`, its gradient —
+  `BELOW_HORIZON_COLOR`, `HORIZON_COLOR` up to `ZENITH_COLOR` — baked into
+  vertex colours once when it's built, under an unlit material. One draw
+  call, no lighting, no textures, no shadows (`NotShadowCaster`,
+  `NotShadowReceiver`). Drawn opaque and far away, it's only shaded where no
+  terrain is in front of it.
+- **The sun** (`sun.rs`) is one more unlit cube, `SUN_SIZE` across at
+  `SUN_DISTANCE` along the sun's direction (`SUN_AZIMUTH_DEGREES`,
+  `SUN_ELEVATION_DEGREES`), turned off-square by `SUN_TILT_DEGREES` so three
+  faces show, each shaded a fixed amount so the edges read. Drawn at
+  `SUN_GLOW` times its colour, since tone mapping dulls plain full
+  brightness.
+- **The sunlight** is a `DirectionalLight` shining from that same direction,
+  so shadows fall away from where the sun is drawn. It used to be
+  `render::WorldLight`, at a fixed angle.
+- **The skylight** is Bevy's `GlobalAmbientLight`, set to
+  `SKYLIGHT_COLOR` at `SKYLIGHT_BRIGHTNESS`: the light from the whole sky
+  that fills everything the sun doesn't reach. It's what decides how dark
+  shade is — at Bevy's default (80) a wall facing away from the sun, or the
+  land in a mountain's shadow, was nearly black. One constant term in the
+  shading, so it costs nothing extra.
+- Both hang off a `SkyRoot` that `center_sky_on_camera` keeps on the
+  camera's position (not its rotation, so up stays up). It runs after
+  `camera::PlaceWorldCamera` and before transforms propagate, and only on
+  frames the camera moved — the one piece of per-frame work.
+
+`SKY_RADIUS` has to be past the furthest loaded terrain and inside the
+camera's far plane (1000). Raising `RENDER_DISTANCE` past about 15 chunks
+means raising it too.
+
+**Later:** a day/night cycle can retint the one shared material, rewrite
+the dome's few hundred vertex colours when the gradient itself changes (a
+sunset), and move the sun and its light; anything per-pixel (auroras) is the
+point to switch the dome to a small custom shader material.
+
 ## Render
 
 `render/` owns turning `world/`'s chunk data into what the player sees:
@@ -870,54 +999,68 @@ the same direction as `input/` depending on `camera/`.
 [`binary_greedy_meshing`](https://github.com/Inspirateur/binary-greedy-meshing)
 crate — a Rust port of the reference algorithm at
 [cgerikj/binary-greedy-meshing](https://github.com/cgerikj/binary-greedy-meshing)
-— rather than a hand-rolled mesher. This replaced an earlier hand-written
-face-culled mesher (still only emitting a face where the neighbouring block
-isn't solid, no merging) that lived here first; see Reversals in
-`IMPROVEMENTS.md`. The crate doesn't just cull hidden faces, it *merges*
-adjacent same-type faces into the largest quad it can, using bitwise
-operations to do it fast — a flat 32×32 floor becomes one quad instead of
-1,024. It's generic over chunk size (a `const` parameter on `bgm::Mesher`),
-so it works with our own `CHUNK_SIZE` rather than requiring its demo's 62.
+— rather than a hand-rolled mesher (see Reversals in `IMPROVEMENTS.md`). It
+doesn't just cull hidden faces, it *merges* adjacent faces of the same voxel
+id into the largest quad it can, using bitwise operations — a flat 32×32
+floor becomes one quad instead of 1,024. It's generic over chunk size (a
+`const` parameter on `bgm::Mesher`), so it works with our own `CHUNK_SIZE`.
+
+**Voxel ids and colour** (`palette.rs`). Each kind of full cube has its own
+voxel id (`terrain_voxel`); air, water and partial blocks are `0`, empty to
+the mesher. Faces merge only within one id, so grass and stone never share a
+quad, and each quad's id finds its colour again (`terrain_color`, from
+`config::blocks`, converted to linear once). Colours go into the mesh as
+vertex colours, so every chunk still shares one plain white material and
+batches together: colour costs no extra draw calls. Slabs and stairs take
+`SHAPED_STONE_COLOR`. A `VoxelMap` (an id function plus what an unloaded
+neighbour counts as) is what `greedy_quads` meshes by, so the water surface
+reuses the same padded-buffer code with its own map.
 
 The crate needs its input **padded**: a chunk's own blocks in the middle,
 surrounded by one block of neighbouring data on every side, so it can tell
 whether a boundary face is hidden by whatever's next door.
-`write_neighbor_padding` fills that padding from `LoadedChunks`, wherever a
-face-adjacent neighbour happens to be loaded — this is what gives real
-cross-chunk face culling, closing the gap the old mesher had (it never
-looked past its own chunk's data at all; see `docs/AUDIT.md` 1.6). Only the
-six face-adjacent neighbours are read, never a diagonal one: the crate's
-face culling only ever looks at a cell's direct neighbour, so a diagonal
-chunk's data is never actually consulted regardless of what it contains. A
-neighbour that isn't loaded leaves its side of the padding as air, exactly
-the old exposed-edge behaviour. Three unit tests cover an empty chunk
-producing no geometry, a fully solid chunk with no neighbours merging into
-exactly one quad per side (six total — proof the merging is real, not just
-culling), and a solid neighbour on one side removing exactly that one face.
+`write_neighbor_padding` fills that padding from the six face-adjacent
+neighbours (never a diagonal: face culling only looks at a direct
+neighbour). A neighbour that isn't loaded counts as solid
+(`world::solid_when_unloaded` — inside the world or below it, never the sky
+above it), so no wall is drawn against ground still generating or past the
+render distance. `nothing_to_draw` skips the mesher outright for a chunk
+that's all air or all water, or all full cubes buried on every side — most
+of the world. Tests cover an empty chunk, a buried one, one in open air
+merging into exactly six quads, unloaded ground hiding faces but the sky
+not, and a loaded solid neighbour removing exactly one face.
 
-**`material.rs`** builds one shared `Handle<StandardMaterial>` at `Startup`
-and every chunk mesh reuses it — the same reasoning the old placeholder
-scene used for its one shared cube mesh, just on the material side. A
-texture atlas (a sprite per block type) is what replaces this once there is
-more than one visible block type worth telling apart.
+**`water.rs`** draws the water surface: a separate mesh per chunk, because
+it needs its own blended material. Only the top of the water is drawn —
+water faces with air above, the `Up` quads of a greedy pass where water is
+the one voxel — lowered by `WATER_SURFACE_DROP` so shores read as water
+lapping at the ground. Generated water fills every gap below sea level, so
+it never meets air at its sides. Chunks without water (`Chunk::has_water`)
+skip it outright. Its entity carries a `WaterSurface` marker rather than
+`ChunkPos`, so the debug triangle count stays terrain-only, and
+`NotShadowCaster`, so the seabed stays lit.
 
-**`mod.rs`** wires it together: `spawn_chunk_meshes` reacts to `ChunkLoaded`
-by meshing the chunk and spawning an entity (`Mesh3d`, the shared material,
-a `Transform` at the chunk's origin, and the `ChunkPos` itself as a
-component). It then also **re-meshes any of that chunk's already-spawned
-neighbours** — necessary precisely because of the padding scheme above: a
-neighbour meshed *before* this chunk existed was built as if this side were
-open air, and nothing else would ever tell it that's no longer true.
-`despawn_chunk_meshes` reacts to `ChunkUnloaded` by looking the entity up in
-`ChunkEntities` (a `HashMap<ChunkPos, Entity>`, so a single-chunk despawn is
-one lookup rather than a scan) and despawning it. `despawn_all_chunk_meshes`
-runs on leaving `GameState::InGame` and clears every remaining entity in one
-pass — independent of `ChunkUnloaded`, since `world/`'s whole-map reset on
-the same transition doesn't fire one message per chunk. This module also
-owns the world's `DirectionalLight`: it exists purely so chunk meshes are
-visible, which is the same category of thing as the material they're given,
-and there's no better home for a single light yet — a dedicated lighting
-module is the natural extraction point once there's more than one.
+**`material.rs`** builds the two shared materials at `Startup`: the
+terrain's — white (the colour is in the vertices), matte, so flat land has
+no sheen of sunlight — and the water's: `WATER_COLOR` with alpha blending,
+glossy so the sun glints off it, double-sided so it's visible from
+underwater. A texture atlas is what replaces the flat colours when blocks
+need more than a colour.
+
+**`mod.rs`** wires it together. `ChunkDrawing::draw` builds a chunk's two
+meshes and brings its two entities in line with them through `place`:
+update the mesh, spawn an entity, despawn it, or nothing. `ChunkEntities`
+maps each chunk to its terrain entity and its water entity, so an unload is
+two lookups rather than a scan. `spawn_chunk_meshes` draws every chunk that
+loaded this frame, then re-draws each already-loaded neighbour it touches,
+once: a neighbour meshed before this chunk existed is stale — a face it hid
+against unloaded ground may now be open, or one it drew may now be covered
+— which is also why a neighbour with nothing to draw before can get its
+first entity here. `despawn_chunk_meshes` reacts to `ChunkUnloaded`;
+`despawn_all_chunk_meshes` clears everything on leaving `InGame` in one
+pass, independent of `ChunkUnloaded`, since `world/`'s whole-map reset
+doesn't fire one message per chunk. The light the terrain is lit by is the
+sun's, in `sky/`.
 
 **`debug.rs` (debug builds only)** adds three visual testing aids, following
 the same two-gate shape as `world::debug` (`#[cfg(debug_assertions)]` plus

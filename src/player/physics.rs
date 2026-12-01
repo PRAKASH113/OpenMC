@@ -16,6 +16,15 @@
 //! [`StepSmoothing`] records how far, for the body and camera to ease up
 //! over a few frames instead of snapping.
 //!
+//! **Crouching.** Sneaking shrinks the box to
+//! [`config::CROUCHED_HITBOX_HEIGHT`], so the player fits under lower gaps;
+//! letting go of sneak there keeps them crouched until there's room to
+//! stand ([`Motion::crouched`]). Sneaking on the ground also never walks off
+//! a drop deeper than [`config::SNEAK_EDGE_DEPTH`]: each horizontal axis
+//! that would leave the box with nothing under it is cancelled, so the
+//! player stops at the edge and slides along it. [`Crouch`] eases how
+//! crouched the body *looks*, for the animation and camera.
+//!
 //! The collision maths is plain functions over a "which boxes is this block"
 //! callback, so it's unit-tested below without a world or an `App`.
 
@@ -39,6 +48,12 @@ impl<F: Fn(IVec3) -> &'static [BlockBox]> Shapes for F {}
 #[derive(Component, Default, Clone, Copy, PartialEq, Debug)]
 pub(crate) struct StepSmoothing(pub(crate) f32);
 
+/// How crouched the player is drawn, `0` standing to `1` fully crouched,
+/// easing after [`Motion::crouched`] at [`config::SNEAK_BLEND_RATE`]. Read
+/// by `animation` (the crouch pose) and `camera::follow` (the lowered view).
+#[derive(Component, Default, Clone, Copy, PartialEq, Debug)]
+pub(crate) struct Crouch(pub(crate) f32);
+
 /// The player's physical state carried between frames.
 #[derive(Component, Default)]
 pub(crate) struct Motion {
@@ -51,6 +66,9 @@ pub(crate) struct Motion {
     /// Deliberately never `y` — landing blocks that axis every frame while
     /// walking on flat ground, and that must never read as a wall hit.
     horizontal_collision: bool,
+    /// Whether the box is the crouched one: sneaking, or kept crouched
+    /// because there's no room above to stand up.
+    crouched: bool,
 }
 
 impl Motion {
@@ -72,6 +90,13 @@ impl Motion {
     /// landing is. Zero while flying and on the frame of landing.
     pub(crate) fn vertical_velocity(&self) -> f32 {
         self.vertical_velocity
+    }
+
+    /// Whether the player is crouched: sneaking, or held down by a ceiling
+    /// too low to stand under. Read by `input::movement` (crouched moves at
+    /// sneaking pace) and [`settle_crouch`].
+    pub(crate) fn crouched(&self) -> bool {
+        self.crouched
     }
 }
 
@@ -113,7 +138,7 @@ type PhysicsBody = (
     &'static mut Motion,
     &'static mut StepSmoothing,
     &'static MovementIntent,
-    &'static Flying,
+    &'static mut Flying,
 );
 
 pub(super) fn apply_physics(
@@ -122,10 +147,20 @@ pub(super) fn apply_physics(
     collision: Res<CollisionEnabled>,
     mut player: Query<PhysicsBody, With<Player>>,
 ) {
-    let Ok((mut transform, mut motion, mut smoothing, intent, flying)) = player.single_mut() else {
+    let Ok((mut transform, mut motion, mut smoothing, intent, mut flying)) = player.single_mut()
+    else {
         return;
     };
     let dt = time.delta_secs();
+    let shapes = |block| world.collision_boxes(block);
+    // Before the idle check: letting go of sneak while standing still has
+    // to stand the player up. Only a player already crouched and no longer
+    // sneaking looks for head room, which is rare.
+    motion.crouched = intent.sneak
+        || (motion.crouched
+            && collision.0
+            && overlaps_solid(STANDING, transform.translation, &shapes));
+    let body = Hitbox::of(motion.crouched);
     let idle = intent.horizontal == Vec3::ZERO && intent.vertical == 0.0 && !intent.jump;
 
     // Standing still on the ground, or hovering in flight, is the common
@@ -166,12 +201,12 @@ pub(super) fn apply_physics(
 
     // Stepping up is for walking: on the ground, not in flight.
     let can_step = motion.grounded && !flying.0;
-    let moved = move_and_collide(
-        transform.translation,
-        delta,
-        |block| world.collision_boxes(block),
-        can_step,
-    );
+    let delta = if motion.crouched && can_step {
+        hold_to_edges(transform.translation, delta, &shapes)
+    } else {
+        delta
+    };
+    let moved = move_and_collide(body, transform.translation, delta, shapes, can_step);
     motion.horizontal_collision = moved.blocked.x || moved.blocked.z;
     if moved.stepped > 0.0 {
         smoothing.0 = lagged_after_step(smoothing.0, moved.stepped);
@@ -186,6 +221,10 @@ pub(super) fn apply_physics(
     } else if moved.blocked.y {
         motion.grounded = delta.y < 0.0;
         motion.vertical_velocity = 0.0;
+        if lands_from_flight(flying.0, delta.y) {
+            flying.0 = false;
+            info!("player: landed, stopped flying");
+        }
     } else {
         motion.grounded = false;
     }
@@ -193,6 +232,13 @@ pub(super) fn apply_physics(
     if moved.position != transform.translation {
         transform.translation = moved.position;
     }
+}
+
+/// Whether a move that just stopped against something vertically ends
+/// flight: flying down (`delta_y` negative) into the ground puts the feet on
+/// it, and the player walks from there. Flying up into a ceiling doesn't.
+fn lands_from_flight(flying: bool, delta_y: f32) -> bool {
+    flying && delta_y < 0.0
 }
 
 /// The [`StepSmoothing`] after stepping up `stepped` blocks: that much
@@ -219,6 +265,60 @@ pub(super) fn settle_step_smoothing(
     smoothing.0 = if eased.abs() < 1e-3 { 0.0 } else { eased };
 }
 
+/// Eases [`Crouch`] toward whether the player is crouched. Skips the work
+/// whenever it's already there, which is nearly always.
+pub(super) fn settle_crouch(
+    time: Res<Time>,
+    mut player: Query<(&Motion, &mut Crouch), With<Player>>,
+) {
+    let Ok((motion, mut crouch)) = player.single_mut() else {
+        return;
+    };
+    let target = if motion.crouched { 1.0 } else { 0.0 };
+    if crouch.0 != target {
+        crouch.0 = eased_crouch(crouch.0, target, time.delta_secs());
+    }
+}
+
+/// One frame of [`Crouch`] easing from `current` toward `target`, landing
+/// exactly on it once close.
+fn eased_crouch(current: f32, target: f32, dt: f32) -> f32 {
+    let eased = target + (current - target) * (-config::SNEAK_BLEND_RATE * dt).exp();
+    if (eased - target).abs() < 1e-3 {
+        target
+    } else {
+        eased
+    }
+}
+
+/// Sneaking on the ground: `delta` with any horizontal axis cancelled that
+/// would leave the box at `position` with no ground within
+/// [`config::SNEAK_EDGE_DEPTH`] under it. `x` first, then `z` with what's
+/// left of `x`, so a diagonal off a corner is caught too. A player already
+/// over a drop (walked off before sneaking) isn't held at all.
+fn hold_to_edges(position: Vec3, delta: Vec3, shapes: &impl Shapes) -> Vec3 {
+    if !ground_under(position, shapes) {
+        return delta;
+    }
+    let mut kept = delta;
+    if kept.x != 0.0 && !ground_under(position + Vec3::X * kept.x, shapes) {
+        kept.x = 0.0;
+    }
+    if kept.z != 0.0 && !ground_under(position + Vec3::new(kept.x, 0.0, kept.z), shapes) {
+        kept.z = 0.0;
+    }
+    kept
+}
+
+/// Whether anything solid lies under the box's footprint at `position`,
+/// within [`config::SNEAK_EDGE_DEPTH`] below the feet.
+fn ground_under(position: Vec3, shapes: &impl Shapes) -> bool {
+    let half = config::HITBOX_WIDTH / 2.0;
+    let min = position - Vec3::new(half, config::SNEAK_EDGE_DEPTH, half);
+    let max = position + Vec3::new(half, 0.0, half);
+    solid_boxes_in(min, max, shapes).next().is_some()
+}
+
 /// The furthest the box moves in one collision step. Under one block, so a
 /// single step can never jump clean over a block-thick wall or floor; a
 /// longer move (a fast fall, a slow frame) is split into several steps.
@@ -227,6 +327,46 @@ const MAX_STEP: f32 = 0.45;
 /// How far short of a block the box stops, so rounding can never leave it
 /// overlapping what it just stopped against.
 const EPSILON: f32 = 1e-3;
+
+/// The player's collision box: [`config::HITBOX_WIDTH`] square, standing
+/// on its position, as tall as standing or crouched makes it.
+#[derive(Clone, Copy, Debug)]
+struct Hitbox {
+    height: f32,
+}
+
+const STANDING: Hitbox = Hitbox {
+    height: config::HITBOX_HEIGHT,
+};
+const CROUCHED: Hitbox = Hitbox {
+    height: config::CROUCHED_HITBOX_HEIGHT,
+};
+
+impl Hitbox {
+    fn of(crouched: bool) -> Self {
+        if crouched { CROUCHED } else { STANDING }
+    }
+
+    /// How far the box reaches below and above its position along `axis`:
+    /// the feet are the bottom, and it's centred horizontally.
+    fn extents(self, axis: usize) -> (f32, f32) {
+        if axis == 1 {
+            (0.0, self.height)
+        } else {
+            let half = config::HITBOX_WIDTH / 2.0;
+            (half, half)
+        }
+    }
+
+    /// The box's corners standing at `position`.
+    fn bounds(self, position: Vec3) -> (Vec3, Vec3) {
+        let half = config::HITBOX_WIDTH / 2.0;
+        (
+            position - Vec3::new(half, 0.0, half),
+            position + Vec3::new(half, self.height, half),
+        )
+    }
+}
 
 /// Where an attempted move ended up.
 #[derive(Debug)]
@@ -249,8 +389,14 @@ struct Moved {
 /// standing on. If the box already overlaps something solid before moving —
 /// in practice, only a chunk that hasn't generated yet — nothing moves and
 /// the result says `stuck`, rather than guessing which way is out.
-fn move_and_collide(position: Vec3, delta: Vec3, shapes: impl Shapes, can_step: bool) -> Moved {
-    if overlaps_solid(position, &shapes) {
+fn move_and_collide(
+    body: Hitbox,
+    position: Vec3,
+    delta: Vec3,
+    shapes: impl Shapes,
+    can_step: bool,
+) -> Moved {
+    if overlaps_solid(body, position, &shapes) {
         return Moved {
             position,
             blocked: BVec3::TRUE,
@@ -270,9 +416,9 @@ fn move_and_collide(position: Vec3, delta: Vec3, shapes: impl Shapes, can_step: 
             if blocked[axis] || step[axis] == 0.0 {
                 continue;
             }
-            let (next, hit) = move_axis(position, axis, step[axis], &shapes);
+            let (next, hit) = move_axis(body, position, axis, step[axis], &shapes);
             let climbed = (hit && can_step && axis != 1)
-                .then(|| step_up(position, axis, step[axis], &shapes))
+                .then(|| step_up(body, position, axis, step[axis], &shapes))
                 .flatten();
             match climbed {
                 Some((next, rise)) => {
@@ -300,15 +446,21 @@ fn move_and_collide(position: Vec3, delta: Vec3, shapes: impl Shapes, can_step: 
 /// there. Returns where the box ends up and how far it rose, or `None` if
 /// that doesn't work — there's no room above, the obstacle is taller than a
 /// step, or the box would come back down where it started.
-fn step_up(position: Vec3, axis: usize, amount: f32, shapes: &impl Shapes) -> Option<(Vec3, f32)> {
+fn step_up(
+    body: Hitbox,
+    position: Vec3,
+    axis: usize,
+    amount: f32,
+    shapes: &impl Shapes,
+) -> Option<(Vec3, f32)> {
     // A hair over the step, so a box resting the usual hair above the
     // ground clears a step exactly that tall.
     let lift = config::STEP_HEIGHT + 2.0 * EPSILON;
     let lifted = position + Vec3::Y * lift;
-    if overlaps_solid(lifted, shapes) {
+    if overlaps_solid(body, lifted, shapes) {
         return None;
     }
-    let (forward, _) = move_axis(lifted, axis, amount, shapes);
+    let (forward, _) = move_axis(body, lifted, axis, amount, shapes);
     if forward[axis] == lifted[axis] {
         return None;
     }
@@ -319,7 +471,7 @@ fn step_up(position: Vec3, axis: usize, amount: f32, shapes: &impl Shapes) -> Op
     let mut remaining = lift;
     while remaining > 0.0 {
         let drop = remaining.min(MAX_STEP);
-        let (next, hit) = move_axis(landed, 1, -drop, shapes);
+        let (next, hit) = move_axis(body, landed, 1, -drop, shapes);
         landed = next;
         remaining -= drop;
         if hit {
@@ -334,17 +486,24 @@ fn step_up(position: Vec3, axis: usize, amount: f32, shapes: &impl Shapes) -> Op
 /// Moves along one axis by `amount` (at most [`MAX_STEP`]), or, if that
 /// would overlap something solid, stops flush against the nearest box in the
 /// way. Returns the new position and whether anything got in the way.
-fn move_axis(position: Vec3, axis: usize, amount: f32, shapes: &impl Shapes) -> (Vec3, bool) {
+fn move_axis(
+    body: Hitbox,
+    position: Vec3,
+    axis: usize,
+    amount: f32,
+    shapes: &impl Shapes,
+) -> (Vec3, bool) {
     let mut moved = position;
     moved[axis] += amount;
-    let mut hits = solid_boxes_overlapping(moved, shapes).peekable();
+    let (low, high) = body.bounds(moved);
+    let mut hits = solid_boxes_in(low, high, shapes).peekable();
     if hits.peek().is_none() {
         return (moved, false);
     }
 
     // Stop just short of the nearest face met: the lowest near side of
     // anything hit going up an axis, the highest far side going down.
-    let (below, above) = extents(axis);
+    let (below, above) = body.extents(axis);
     let flush = if amount > 0.0 {
         let nearest = hits.map(|(min, _)| min[axis]).fold(f32::INFINITY, f32::min);
         (nearest - above - EPSILON).max(position[axis])
@@ -357,48 +516,29 @@ fn move_axis(position: Vec3, axis: usize, amount: f32, shapes: &impl Shapes) -> 
 
     let mut stopped = position;
     stopped[axis] = flush;
-    if overlaps_solid(stopped, shapes) {
+    if overlaps_solid(body, stopped, shapes) {
         return (position, true);
     }
     (stopped, true)
 }
 
-/// How far the box reaches below and above `position` along `axis`: the feet
-/// are the bottom of the box, and it's centred horizontally.
-fn extents(axis: usize) -> (f32, f32) {
-    if axis == 1 {
-        (0.0, config::HITBOX_HEIGHT)
-    } else {
-        let half = config::HITBOX_WIDTH / 2.0;
-        (half, half)
-    }
+/// Whether `body` at `position` overlaps anything solid.
+fn overlaps_solid(body: Hitbox, position: Vec3, shapes: &impl Shapes) -> bool {
+    let (min, max) = body.bounds(position);
+    solid_boxes_in(min, max, shapes).next().is_some()
 }
 
-/// The box's corners for a player standing at `position`.
-fn bounds(position: Vec3) -> (Vec3, Vec3) {
-    let half = config::HITBOX_WIDTH / 2.0;
-    (
-        position - Vec3::new(half, 0.0, half),
-        position + Vec3::new(half, config::HITBOX_HEIGHT, half),
-    )
-}
-
-/// Whether the box at `position` overlaps anything solid.
-fn overlaps_solid(position: Vec3, shapes: &impl Shapes) -> bool {
-    solid_boxes_overlapping(position, shapes).next().is_some()
-}
-
-/// Every solid box, in world space as `(min, max)`, that the player's box at
-/// `position` overlaps.
+/// Every solid box, in world space as `(min, max)`, that the region from
+/// `min` to `max` overlaps.
 ///
 /// Only a real overlap counts: a box that just *touches* a face (standing
 /// exactly on the ground) doesn't. For the same reason, the blocks searched
-/// leave out any that only start where the box ends.
-fn solid_boxes_overlapping(
-    position: Vec3,
+/// leave out any that only start where the region ends.
+fn solid_boxes_in(
+    min: Vec3,
+    max: Vec3,
     shapes: &impl Shapes,
 ) -> impl Iterator<Item = (Vec3, Vec3)> {
-    let (min, max) = bounds(position);
     let low = min.floor().as_ivec3();
     let high = max.ceil().as_ivec3() - IVec3::ONE;
     (low.y..=high.y)
@@ -456,7 +596,7 @@ mod tests {
     fn moving_through_open_air_goes_the_whole_way() {
         let start = Vec3::new(0.5, 5.0, 0.5);
         let delta = Vec3::new(1.0, -1.0, 0.5);
-        let moved = move_and_collide(start, delta, ground, false);
+        let moved = move_and_collide(STANDING, start, delta, ground, false);
         assert!(moved.position.abs_diff_eq(start + delta, 1e-5));
         assert_eq!(moved.blocked, BVec3::FALSE);
     }
@@ -464,6 +604,7 @@ mod tests {
     #[test]
     fn falling_lands_flush_on_the_ground() {
         let moved = move_and_collide(
+            STANDING,
             Vec3::new(0.5, 1.0, 0.5),
             Vec3::new(0.0, -3.0, 0.0),
             ground,
@@ -481,6 +622,7 @@ mod tests {
     fn a_long_fall_does_not_tunnel_through_a_one_block_floor() {
         let floor = cubes(|block: IVec3| block.y == 0);
         let moved = move_and_collide(
+            STANDING,
             Vec3::new(0.5, 10.0, 0.5),
             Vec3::new(0.0, -20.0, 0.0),
             floor,
@@ -497,6 +639,7 @@ mod tests {
     fn walking_into_a_wall_stops_flush_against_it() {
         let wall = cubes(|block: IVec3| block.y < 0 || block.x >= 3);
         let moved = move_and_collide(
+            STANDING,
             Vec3::new(1.0, 0.0, 0.5),
             Vec3::new(5.0, 0.0, 0.0),
             wall,
@@ -510,7 +653,7 @@ mod tests {
     fn a_wall_only_stops_the_axis_that_hits_it() {
         let wall = cubes(|block: IVec3| block.y < 0 || block.x >= 3);
         let start = Vec3::new(1.0, 0.0, 0.5);
-        let moved = move_and_collide(start, Vec3::new(5.0, 0.0, 2.0), wall, false);
+        let moved = move_and_collide(STANDING, start, Vec3::new(5.0, 0.0, 2.0), wall, false);
         assert!(moved.blocked.x);
         assert!(!moved.blocked.z);
         assert!(
@@ -523,6 +666,7 @@ mod tests {
     fn a_ceiling_stops_a_jump_with_the_head_just_under_it() {
         let tunnel = cubes(|block: IVec3| block.y < 0 || block.y >= 3);
         let moved = move_and_collide(
+            STANDING,
             Vec3::new(0.5, 0.0, 0.5),
             Vec3::new(0.0, 3.0, 0.0),
             tunnel,
@@ -539,14 +683,20 @@ mod tests {
     fn starting_inside_solid_ground_moves_nothing() {
         let everything = cubes(|_: IVec3| true);
         let start = Vec3::new(0.5, 0.5, 0.5);
-        let moved = move_and_collide(start, Vec3::new(1.0, -1.0, 1.0), everything, false);
+        let moved = move_and_collide(
+            STANDING,
+            start,
+            Vec3::new(1.0, -1.0, 1.0),
+            everything,
+            false,
+        );
         assert!(moved.stuck);
         assert_eq!(moved.position, start);
     }
 
     #[test]
     fn standing_exactly_on_a_block_is_not_overlapping_it() {
-        assert!(!overlaps_solid(Vec3::new(0.5, 0.0, 0.5), &ground));
+        assert!(!overlaps_solid(STANDING, Vec3::new(0.5, 0.0, 0.5), &ground));
     }
 
     /// Standing on the ground the usual hair above it, at `x`.
@@ -558,6 +708,7 @@ mod tests {
     fn standing_on_a_slab_rests_at_half_height() {
         let slab = ground_with(IVec3::new(0, 0, 0), Block::Slab);
         let moved = move_and_collide(
+            STANDING,
             Vec3::new(0.5, 2.0, 0.5),
             Vec3::new(0.0, -3.0, 0.0),
             slab,
@@ -573,7 +724,13 @@ mod tests {
     #[test]
     fn walking_into_a_slab_steps_up_onto_it() {
         let slab = ground_with(IVec3::new(2, 0, 0), Block::Slab);
-        let moved = move_and_collide(on_ground(1.0), Vec3::new(1.0, 0.0, 0.0), slab, true);
+        let moved = move_and_collide(
+            STANDING,
+            on_ground(1.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            slab,
+            true,
+        );
         assert!(!moved.blocked.x);
         assert!(close(moved.position.x, 2.0));
         assert!(
@@ -587,15 +744,27 @@ mod tests {
     #[test]
     fn walking_into_a_slab_without_stepping_stops_against_it() {
         let slab = ground_with(IVec3::new(2, 0, 0), Block::Slab);
-        let moved = move_and_collide(on_ground(1.0), Vec3::new(1.0, 0.0, 0.0), slab, false);
+        let moved = move_and_collide(
+            STANDING,
+            on_ground(1.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            slab,
+            false,
+        );
         assert!(moved.blocked.x);
         assert_eq!(moved.stepped, 0.0);
     }
 
     #[test]
     fn a_full_block_is_too_tall_to_step_onto() {
-        let cube = ground_with(IVec3::new(2, 0, 0), Block::Solid);
-        let moved = move_and_collide(on_ground(1.0), Vec3::new(1.0, 0.0, 0.0), cube, true);
+        let cube = ground_with(IVec3::new(2, 0, 0), Block::Stone);
+        let moved = move_and_collide(
+            STANDING,
+            on_ground(1.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            cube,
+            true,
+        );
         assert!(moved.blocked.x);
         assert!(close(moved.position.x, 2.0 - HALF_WIDTH - EPSILON));
         assert_eq!(moved.stepped, 0.0);
@@ -608,19 +777,38 @@ mod tests {
             Block::Stairs(crate::world::Facing::East),
         );
         // Onto the bottom half…
-        let first = move_and_collide(on_ground(1.0), Vec3::new(1.0, 0.0, 0.0), &stair, true);
+        let first = move_and_collide(
+            STANDING,
+            on_ground(1.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            &stair,
+            true,
+        );
         assert!(
             close(first.position.y, 0.5 + EPSILON),
             "{}",
             first.position.y
         );
         // …then onto the top half.
-        let second = move_and_collide(first.position, Vec3::new(0.8, 0.0, 0.0), &stair, true);
+        let second = move_and_collide(
+            STANDING,
+            first.position,
+            Vec3::new(0.8, 0.0, 0.0),
+            &stair,
+            true,
+        );
         assert!(
             close(second.position.y, 1.0 + EPSILON),
             "{}",
             second.position.y
         );
+    }
+
+    #[test]
+    fn flying_down_onto_the_ground_lands_and_flying_up_into_a_ceiling_does_not() {
+        assert!(lands_from_flight(true, -0.2));
+        assert!(!lands_from_flight(true, 0.2));
+        assert!(!lands_from_flight(false, -0.2));
     }
 
     #[test]
@@ -641,8 +829,75 @@ mod tests {
                 ground(position)
             }
         };
-        let moved = move_and_collide(on_ground(1.0), Vec3::new(1.0, 0.0, 0.0), low, true);
+        let moved = move_and_collide(
+            STANDING,
+            on_ground(1.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            low,
+            true,
+        );
         assert!(moved.blocked.x);
         assert_eq!(moved.stepped, 0.0);
+    }
+
+    #[test]
+    fn a_crouched_box_fits_under_a_ceiling_a_standing_one_does_not() {
+        // A ceiling 1.6 above the ground from x = 2 on: the underside of a
+        // box filling the top of the block at y = 1.
+        static CEILING: [BlockBox; 1] = [BlockBox {
+            min: [0.0, 0.6, 0.0],
+            max: [1.0, 1.0, 1.0],
+        }];
+        let low = |block: IVec3| -> &'static [BlockBox] {
+            if block.y == 1 && block.x >= 2 {
+                &CEILING
+            } else {
+                ground(block)
+            }
+        };
+        let start = on_ground(1.0);
+        let standing = move_and_collide(STANDING, start, Vec3::X * 1.5, low, false);
+        assert!(standing.blocked.x);
+        let crouched = move_and_collide(CROUCHED, start, Vec3::X * 1.5, low, false);
+        assert!(!crouched.blocked.x);
+        // Under it, there's no room to stand back up.
+        assert!(overlaps_solid(STANDING, crouched.position, &low));
+    }
+
+    #[test]
+    fn sneaking_stops_at_an_edge_and_slides_along_it() {
+        // Ground only where x < 2: a drop past x = 2.
+        let ledge = cubes(|block: IVec3| block.y < 0 && block.x < 2);
+        let at_edge = Vec3::new(2.0 + HALF_WIDTH - 0.01, EPSILON, 0.5);
+        let held = hold_to_edges(at_edge, Vec3::new(0.1, 0.0, 0.1), &ledge);
+        assert_eq!(held.x, 0.0);
+        assert_eq!(held.z, 0.1);
+    }
+
+    #[test]
+    fn sneaking_still_steps_down_off_a_slab() {
+        // Standing on a slab at x < 2, with the ground half a block lower
+        // beyond it.
+        let step = |block: IVec3| {
+            if block.y == 0 && block.x < 2 {
+                Block::Slab.boxes()
+            } else {
+                ground(block)
+            }
+        };
+        let on_slab = Vec3::new(1.5, 0.5 + EPSILON, 0.5);
+        let held = hold_to_edges(on_slab, Vec3::X, &step);
+        assert_eq!(held.x, 1.0);
+    }
+
+    #[test]
+    fn crouch_eases_and_settles_exactly() {
+        let partway = eased_crouch(0.0, 1.0, 1.0 / 60.0);
+        assert!(partway > 0.0 && partway < 1.0);
+        let mut crouch = 0.0;
+        for _ in 0..120 {
+            crouch = eased_crouch(crouch, 1.0, 1.0 / 60.0);
+        }
+        assert_eq!(crouch, 1.0);
     }
 }

@@ -8,9 +8,11 @@
 //! whoever consumes them: [`crate::window`] builds the window from
 //! [`window`], and the systems that read input use [`input`] directly.
 
+pub mod blocks;
 pub mod camera;
 pub mod debug;
 pub mod input;
 pub mod player;
+pub mod sky;
 pub mod window;
 pub mod world;

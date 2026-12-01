@@ -94,7 +94,7 @@ pub(super) fn read_movement(
 
     let double_tap = register_taps(&keys, time.elapsed_secs(), &mut gestures.last_tap);
     update_gestures(&keys, double_tap, mode.0, &mut flying, &mut gestures);
-    *intent = movement_intent(&keys, angles.yaw, flying.0, &gestures);
+    *intent = movement_intent(&keys, angles.yaw, flying.0, motion.crouched(), &gestures);
     gestures.moving = *intent != MovementIntent::default();
 }
 
@@ -211,10 +211,15 @@ fn update_sprint(
 /// the body faces: `W` always walks away from the camera, and the body turns
 /// to follow (`player::facing`). Yaw alone, so forward and right are level:
 /// walking forward while looking down doesn't aim into the ground.
+///
+/// `crouched` is physics' word that the player is still crouched — kept
+/// down by a low ceiling after letting go of sneak — which moves at
+/// sneaking pace too, without counting as sneaking.
 fn movement_intent(
     keys: &ButtonInput<KeyCode>,
     yaw: f32,
     flying: bool,
+    crouched: bool,
     gestures: &Gestures,
 ) -> MovementIntent {
     let facing = Transform::from_rotation(Quat::from_rotation_y(yaw));
@@ -243,16 +248,25 @@ fn movement_intent(
             horizontal: velocity.with_y(0.0),
             vertical: velocity.y * ascent,
             jump: false,
+            sneak: false,
         }
     } else {
+        // On foot the descend key sneaks: slow, and never a sprint.
+        let sneak = keys.pressed(controls::DOWN);
+        let pace = if sneak || crouched {
+            controls::SNEAK_MULTIPLIER
+        } else {
+            sprint
+        };
         let horizontal = (*facing.right() * strafe + *facing.forward() * forward)
             .normalize_or_zero()
             * controls::WALK_SPEED
-            * sprint;
+            * pace;
         MovementIntent {
             horizontal,
             vertical: 0.0,
             jump: keys.just_pressed(controls::UP),
+            sneak,
         }
     }
 }
@@ -491,6 +505,7 @@ mod tests {
             &held(&[controls::FORWARD]),
             0.0,
             false,
+            false,
             &Gestures::default(),
         );
         assert!(
@@ -503,18 +518,25 @@ mod tests {
 
     #[test]
     fn pressing_up_on_foot_asks_for_a_jump() {
-        let intent = movement_intent(&held(&[controls::UP]), 0.0, false, &Gestures::default());
+        let intent = movement_intent(
+            &held(&[controls::UP]),
+            0.0,
+            false,
+            false,
+            &Gestures::default(),
+        );
         assert!(intent.jump);
     }
 
     #[test]
     fn fast_ascent_doubles_the_climb() {
         let keys = held(&[controls::UP]);
-        let normal = movement_intent(&keys, 0.0, true, &Gestures::default());
+        let normal = movement_intent(&keys, 0.0, true, false, &Gestures::default());
         let fast = movement_intent(
             &keys,
             0.0,
             true,
+            false,
             &Gestures {
                 fast_ascent: true,
                 ..default()

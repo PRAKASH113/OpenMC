@@ -1,27 +1,47 @@
-//! The block palette: for now, one shared colour for every solid block.
+//! The two materials every chunk is drawn with: the terrain's, and the
+//! water's.
 //!
-//! A texture atlas (a sprite per block type) arrives once there is more than
-//! one visible block type worth telling apart — with only `Air` (invisible)
-//! and `Solid`, a single flat colour says everything there is to say.
+//! Each is built once at startup and shared by every chunk — one handle
+//! each, so all terrain batches together and all water does too. The
+//! terrain's colours come from its vertices (`palette`), so its material is
+//! plain white; a texture atlas would replace that when blocks need more
+//! than a colour.
 
 use bevy::prelude::*;
 
-/// The only visible block colour right now.
-const SOLID_COLOR: Color = Color::srgb(0.25, 0.65, 0.25);
+use crate::config::blocks as config;
 
-/// The material every chunk mesh is given.
-///
-/// Built once at startup and reused by every chunk — one material handle
-/// shared across every mesh, the same reasoning `scene.rs`'s placeholder
-/// cubes used for their one shared mesh handle, just on the material side.
+/// The material every chunk's terrain mesh is given.
 #[derive(Resource)]
 pub(super) struct ChunkMaterial(pub Handle<StandardMaterial>);
 
-/// Creates [`ChunkMaterial`].
-pub(super) fn build_chunk_material(
+/// The material every chunk's water surface is given.
+#[derive(Resource)]
+pub(super) struct WaterMaterial(pub Handle<StandardMaterial>);
+
+/// Creates [`ChunkMaterial`] and [`WaterMaterial`].
+pub(super) fn build_chunk_materials(
     mut commands: Commands,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
-    let handle = materials.add(StandardMaterial::from_color(SOLID_COLOR));
-    commands.insert_resource(ChunkMaterial(handle));
+    let terrain = materials.add(StandardMaterial {
+        // White: the vertex colours are the block colours.
+        base_color: Color::WHITE,
+        // Matte, like ground: no sheen of sunlight across flat land.
+        perceptual_roughness: 1.0,
+        reflectance: 0.1,
+        ..default()
+    });
+    let water = materials.add(StandardMaterial {
+        base_color: config::WATER_COLOR,
+        alpha_mode: AlphaMode::Blend,
+        // Glossy, so the sun glints off it.
+        perceptual_roughness: 0.15,
+        reflectance: 0.3,
+        // Seen from underwater too.
+        cull_mode: None,
+        ..default()
+    });
+    commands.insert_resource(ChunkMaterial(terrain));
+    commands.insert_resource(WaterMaterial(water));
 }

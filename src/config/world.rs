@@ -4,26 +4,6 @@
 //! sized and laid out lives here so it can be found and tuned without reading
 //! the generation code.
 
-/// Which world is generated.
-///
-/// A settings-surface enum like [`crate::config::input::SprintMode`]: the
-/// choice lives here, and what each world looks like belongs to `world`.
-#[allow(dead_code)]
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum WorldKind {
-    /// Rolling noise terrain: the real game world.
-    Terrain,
-    /// A flat test ground with slab steps, slab platforms, stairs and a
-    /// full-block ledge near the spawn point, for trying out climbing and
-    /// the animation that goes with it.
-    Playground,
-}
-
-/// Which [`WorldKind`] is generated. Change it here and rebuild; there's no
-/// in-game switch yet. One variant is always unconstructed, hence the
-/// `#[allow(dead_code)]` on the enum.
-pub const WORLD: WorldKind = WorldKind::Playground;
-
 /// Side length of a chunk in blocks, applied to all three axes (X, Y, Z).
 ///
 /// A chunk is always a cube: 32 × 32 × 32 blocks. Changing this value
@@ -42,7 +22,7 @@ pub const CHUNK_SIZE: u32 = 32;
 /// farther than the radius says, so a circle is what most games actually
 /// load. At `1` that circle is a 5-column plus shape: the centre plus its
 /// four straight-line neighbours, with the diagonal corners a square would
-/// have included left out. See `world::in_render_distance`. Raising this
+/// have included left out. See `world::column_in_range`. Raising this
 /// further needs no code change, since the loading loop already scans the
 /// real radius.
 ///
@@ -60,20 +40,16 @@ pub const RENDER_DISTANCE: u32 = 6;
 /// blocks. Every column within [`RENDER_DISTANCE`] loads all of it — see
 /// `world::in_vertical_range`.
 ///
-/// Set to `1` for now while vertical loading is new and worth watching
-/// closely; the intended target is `20`. Raising either this or
-/// `CHUNKS_BELOW_SEA_LEVEL` multiplies how many chunks a single loaded
-/// column contains, so it's worth changing in small steps rather than
-/// jumping straight to the target.
-pub const CHUNKS_ABOVE_SEA_LEVEL: u32 = 1;
+/// 16 above and 16 below: 1,024 blocks from the bottom of the world to the
+/// top, sea level halfway. Cheap despite the height, since a chunk that is
+/// all air or all solid is stored as one block (`world::Chunk`).
+pub const CHUNKS_ABOVE_SEA_LEVEL: u32 = 16;
 
 /// Number of chunk layers below sea level (caves, bedrock, etc). Chunk
 /// `y = -1` is the first layer below sea level, `y = -2` the next, down to
 /// `y = -(CHUNKS_BELOW_SEA_LEVEL as i32)`. See [`CHUNKS_ABOVE_SEA_LEVEL`]
 /// for the rest.
-///
-/// Set to `1` for now, same reasoning; the intended target is `12`.
-pub const CHUNKS_BELOW_SEA_LEVEL: u32 = 1;
+pub const CHUNKS_BELOW_SEA_LEVEL: u32 = 16;
 
 // -------------------------------------------------------------------- terrain
 
@@ -81,28 +57,88 @@ pub const CHUNKS_BELOW_SEA_LEVEL: u32 = 1;
 /// for a different one.
 pub const TERRAIN_SEED: u32 = 0;
 
-/// How many octaves of noise are summed to build the heightmap.
-///
-/// Each added octave layers finer detail on top of the last (fractal
-/// Brownian motion — see [`noise::Fbm`]). More octaves means more visible
-/// detail at the cost of more noise samples per column; 4-6 is a reasonable
-/// range for a heightmap like this one.
-pub const TERRAIN_OCTAVES: usize = 4;
+// ---- terrain shape
+//
+// The surface is several noise fields layered together — see
+// `world::generation` for what each one does. Frequencies are cycles per
+// block: smaller is broader.
 
-/// Cycles of the base noise octave per block. Smaller means broader,
-/// smoother hills; larger means tighter, more frequent ones.
-pub const TERRAIN_FREQUENCY: f64 = 0.01;
+/// How far, in blocks, the domain warp pushes each sample point before the
+/// other fields are read. Bends coasts and ridges into curves.
+pub const WARP_STRENGTH: f64 = 40.0;
 
-/// How much each successive octave's contribution shrinks. Lower values
-/// (closer to 0) make the terrain smoother; higher values (closer to 1)
-/// make it rougher, since finer octaves then contribute nearly as much as
-/// coarse ones.
-pub const TERRAIN_PERSISTENCE: f64 = 0.5;
+/// How quickly the domain warp itself changes.
+pub const WARP_FREQUENCY: f64 = 0.004;
 
-/// Height variation from the noise, in blocks, added to and subtracted from
-/// sea level (absolute world height `0`) — the surface never goes above
-/// `TERRAIN_AMPLITUDE` or below `-TERRAIN_AMPLITUDE`. A chunk entirely
-/// outside that band is trivial to generate (solid rock or solid air, no
-/// noise sampled at all — see `world::generation`); only chunks the band
-/// actually passes through cost a noise sample per column.
-pub const TERRAIN_AMPLITUDE: f64 = 10.0;
+/// How broad continents are: low ground and high ground, hundreds of blocks
+/// across.
+pub const CONTINENT_FREQUENCY: f64 = 0.0012;
+
+/// The base height, in blocks, for each continent value (−1 lowest ground
+/// to 1 highest), joined by straight lines. Long flat runs make plains;
+/// steep runs make coasts.
+pub const CONTINENT_HEIGHTS: [(f64, f64); 7] = [
+    (-1.0, -50.0),
+    (-0.35, -20.0),
+    (-0.1, -4.0),
+    (0.05, 3.0),
+    (0.3, 10.0),
+    (0.6, 22.0),
+    (1.0, 34.0),
+];
+
+/// How broad the flat-versus-rugged regions are. Rugged inland ground is
+/// where mountains rise.
+pub const EROSION_FREQUENCY: f64 = 0.0025;
+
+/// How tightly packed mountain ridges are.
+pub const MOUNTAIN_FREQUENCY: f64 = 0.004;
+
+/// How high the tallest peaks rise above the ground around them, in
+/// blocks.
+pub const MOUNTAIN_HEIGHT: f64 = 110.0;
+
+/// How broad rolling hills are.
+pub const HILL_FREQUENCY: f64 = 0.008;
+
+/// How far hills rise and dip, in blocks. Calmer under mountains.
+pub const HILL_HEIGHT: f64 = 12.0;
+
+/// How fine the small bumps on every surface are.
+pub const DETAIL_FREQUENCY: f64 = 0.04;
+
+/// How big those bumps are, in blocks.
+pub const DETAIL_HEIGHT: f64 = 2.5;
+
+// ---- what the ground is made of
+//
+// See `world::surface`. Heights are absolute, in blocks; sea level is 0.
+
+/// Ground no higher than this is sand on top: beaches, and every seabed.
+pub const BEACH_HEIGHT: i32 = 2;
+
+/// How many blocks of soil lie under the top block — dirt under grass, sand
+/// under sand — before stone.
+pub const SOIL_DEPTH: i32 = 3;
+
+/// A column at least this many blocks higher or lower than a neighbour is
+/// a cliff: bare stone on top instead of grass or snow.
+pub const CLIFF_SLOPE: i32 = 3;
+
+/// Above this height, nothing grows: the top is bare stone.
+pub const ROCK_LINE: i32 = 70;
+
+/// Above this height, the top is snow wherever it's flat enough to settle.
+pub const SNOW_LINE: i32 = 92;
+
+/// How far, in blocks, the rock line and snowline wander up and down from
+/// column to column, so they aren't perfectly level.
+pub const LINE_JITTER: i32 = 3;
+
+// ---- loading
+
+/// How many freshly generated chunk columns are added to the world per
+/// frame, at most. Each one is meshed on the main thread as it arrives, so
+/// this spreads a burst of loading — entering a world, crossing into new
+/// ground — over several frames instead of one long hitch.
+pub const COLUMNS_LOADED_PER_FRAME: usize = 3;

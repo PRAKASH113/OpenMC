@@ -5,6 +5,11 @@
 //! cube, and that one list is what both collision (`player::physics`) and
 //! drawing partial blocks (`render::mesh`) use, so what you see is what you
 //! stand on.
+//!
+//! Water is the one block that's neither: no shape (nothing to stand on —
+//! the player sinks through it to the bottom), not a cube to the terrain
+//! mesher (the ground under it is drawn), and drawn on its own as a
+//! see-through surface (`render::water`).
 
 /// A single voxel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -13,9 +18,18 @@ pub(crate) enum Block {
     /// rather than solid ground.
     #[default]
     Air,
-    /// A full cube. Placeholder ground, standing in for real terrain until
-    /// generation grows past "is there ground here".
-    Solid,
+    /// The top of the ground, where it's green.
+    Grass,
+    /// The layer under grass.
+    Dirt,
+    /// Rock: deep underground, and bare on steep slopes and high peaks.
+    Stone,
+    /// Beaches and seabeds.
+    Sand,
+    /// The top of the ground above the snowline.
+    Snow,
+    /// Fills everything below sea level that isn't ground.
+    Water,
     /// The bottom half of a cube: a half-height step.
     Slab,
     /// A stair step: a bottom half all across, and a top half on the side
@@ -91,8 +105,8 @@ impl Block {
     /// The boxes this block is made of, in its own unit cube. Empty for air.
     pub(crate) fn boxes(self) -> &'static [BlockBox] {
         match self {
-            Block::Air => &[],
-            Block::Solid => &FULL,
+            Block::Air | Block::Water => &[],
+            Block::Grass | Block::Dirt | Block::Stone | Block::Sand | Block::Snow => &FULL,
             Block::Slab => &SLAB,
             Block::Stairs(Facing::North) => &STAIRS_NORTH,
             Block::Stairs(Facing::South) => &STAIRS_SOUTH,
@@ -104,7 +118,16 @@ impl Block {
     /// Whether this block fills its whole cube: it hides every face of its
     /// neighbours that touches it, and the fast full-cube mesher can draw it.
     pub(crate) fn is_full(self) -> bool {
-        self == Block::Solid
+        matches!(
+            self,
+            Block::Grass | Block::Dirt | Block::Stone | Block::Sand | Block::Snow
+        )
+    }
+
+    /// Whether this block has any shape: something to stand on and to draw
+    /// as a solid. Air and water don't.
+    pub(crate) fn has_shape(self) -> bool {
+        !self.boxes().is_empty()
     }
 
     /// The boxes of a full cube: what an unloaded block counts as for
@@ -121,9 +144,19 @@ mod tests {
     const ALL_FACINGS: [Facing; 4] = [Facing::North, Facing::South, Facing::East, Facing::West];
 
     #[test]
-    fn only_solid_is_a_full_cube() {
-        assert!(Block::Solid.is_full());
+    fn ground_blocks_are_full_cubes_and_air_and_water_are_not() {
+        for block in [
+            Block::Grass,
+            Block::Dirt,
+            Block::Stone,
+            Block::Sand,
+            Block::Snow,
+        ] {
+            assert!(block.is_full());
+        }
         assert!(!Block::Air.is_full());
+        assert!(!Block::Water.is_full());
+        assert!(Block::Water.boxes().is_empty());
         assert!(!Block::Slab.is_full());
         assert!(!Block::Stairs(Facing::North).is_full());
     }
@@ -136,7 +169,7 @@ mod tests {
 
     #[test]
     fn every_box_stays_inside_its_cube() {
-        let mut blocks = vec![Block::Solid, Block::Slab];
+        let mut blocks = vec![Block::Stone, Block::Slab];
         blocks.extend(ALL_FACINGS.map(Block::Stairs));
         for block in blocks {
             for b in block.boxes() {

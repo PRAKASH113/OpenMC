@@ -10,6 +10,7 @@
 //! detail, and the pitch clamp is a safety limit, not a taste setting.
 
 use bevy::input::keyboard::KeyCode;
+use bevy::input::mouse::MouseButton;
 
 // ---------------------------------------------------------------- movement
 
@@ -29,9 +30,15 @@ pub const RIGHT: KeyCode = KeyCode::KeyD;
 /// and double-tap then hold to rise at double speed.
 pub const UP: KeyCode = KeyCode::Space;
 
-/// While flying: descend. In Creative, double-tap to stop flying and fall
-/// back under gravity. Does nothing on foot yet.
+/// On foot: hold to sneak, crouched and slow. While flying: descend. In
+/// Creative, double-tap to stop flying and fall back under gravity.
 pub const DOWN: KeyCode = KeyCode::ShiftLeft;
+
+// ------------------------------------------------------------------ attack
+
+/// Click to throw one punch; hold to keep punching. A mouse button, so it
+/// can't clash with any key below.
+pub const ATTACK: MouseButton = MouseButton::Left;
 
 // -------------------------------------------------------------------- game
 
@@ -70,6 +77,10 @@ pub const FLY_SPEED: f32 = 12.0;
 /// How much faster the player rises after a double-tap of [`UP`] while
 /// flying, for as long as it stays held.
 pub const FAST_ASCENT_MULTIPLIER: f32 = 2.0;
+
+/// Speed multiplier applied while sneaking (holding [`DOWN`] on foot). No
+/// sprinting while sneaking.
+pub const SNEAK_MULTIPLIER: f32 = 0.3;
 
 /// Speed multiplier applied while sprinting, on foot or flying.
 pub const SPRINT_MULTIPLIER: f32 = 3.0;

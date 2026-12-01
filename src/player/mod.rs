@@ -23,9 +23,10 @@ use bevy::prelude::*;
 pub(crate) use game_mode::ActiveGameMode;
 #[cfg(debug_assertions)]
 pub(crate) use game_mode::in_creative;
-pub(crate) use physics::{Motion, StepSmoothing};
+pub(crate) use physics::{Crouch, Motion, StepSmoothing};
 
 use crate::states::{GameState, InGameState};
+use crate::world::{ActiveWorld, surface_height};
 
 /// Marks the player entity.
 #[derive(Component)]
@@ -63,6 +64,19 @@ pub(crate) struct MovementIntent {
     pub vertical: f32,
     /// Whether a jump was asked for this frame. Ignored while flying.
     pub jump: bool,
+    /// Whether the player is sneaking: on foot, holding the descend key.
+    /// Always `false` in flight, where that key descends instead.
+    pub sneak: bool,
+}
+
+/// What the attack button is asking for this frame: written by
+/// `input::attack`, played by `animation` as punches.
+#[derive(Component, Default, Clone, Copy, PartialEq, Debug)]
+pub(crate) struct AttackIntent {
+    /// Clicked this frame: throw a punch, or queue one after the current.
+    pub pressed: bool,
+    /// Held down: keep punching.
+    pub held: bool,
 }
 
 /// Whether the player is flying: no gravity, and free vertical movement.
@@ -90,13 +104,15 @@ pub(crate) struct PlayerPhysics;
 /// editable source is the Blockbench project `Player.bbmodel`.
 const MODEL_PATH: &str = "models/player.glb";
 
-/// Where the player's feet start when a world loads.
-///
-/// Terrain never rises more than `config::world::TERRAIN_AMPLITUDE` (10)
-/// blocks above sea level, so `15` starts the player clear of the ground,
-/// and gravity takes them down to it. A constant rather than the real
-/// surface height — see `docs/AUDIT.md` 4.8.
-const SPAWN_POSITION: Vec3 = Vec3::new(8.0, 15.0, 16.0);
+/// Which block column the player starts in when a world loads, `(x, z)`.
+/// The height is the ground's there (`world::surface_height`), plus
+/// [`SPAWN_ABOVE_GROUND`].
+const SPAWN_COLUMN: IVec2 = IVec2::new(8, 16);
+
+/// How far above the ground the player's feet start, in blocks. Until the
+/// ground has loaded it counts as solid, so the player waits in place; then
+/// they drop the rest of the way onto it.
+const SPAWN_ABOVE_GROUND: f32 = 1.0;
 
 /// Spawns the player with each world, runs its game mode and physics, and
 /// removes it afterwards.
@@ -122,6 +138,7 @@ impl Plugin for PlayerPlugin {
                     // actually went, and the stride follows both.
                     (
                         physics::settle_step_smoothing,
+                        physics::settle_crouch,
                         facing::turn_body,
                         animation::animate_body,
                     )
@@ -133,22 +150,35 @@ impl Plugin for PlayerPlugin {
     }
 }
 
-fn spawn_player(mut commands: Commands, asset_server: Res<AssetServer>, mode: Res<ActiveGameMode>) {
-    // Start out looking toward the world origin, as the camera used to.
-    let facing = Transform::from_translation(SPAWN_POSITION).looking_at(Vec3::ZERO, Vec3::Y);
+fn spawn_player(
+    mut commands: Commands,
+    asset_server: Res<AssetServer>,
+    mode: Res<ActiveGameMode>,
+    world: Res<ActiveWorld>,
+) {
+    let ground = surface_height(world.0, SPAWN_COLUMN.x, SPAWN_COLUMN.y);
+    let spawn = Vec3::new(
+        SPAWN_COLUMN.x as f32 + 0.5,
+        ground + SPAWN_ABOVE_GROUND,
+        SPAWN_COLUMN.y as f32 + 0.5,
+    );
+    // Start out looking toward the world origin, level.
+    let facing = Transform::from_translation(spawn).looking_at(Vec3::ZERO.with_y(spawn.y), Vec3::Y);
     let (yaw, pitch, _) = facing.rotation.to_euler(EulerRot::YXZ);
 
     commands.spawn((
         Player,
         LookAngles { yaw, pitch },
         MovementIntent::default(),
+        AttackIntent::default(),
         Flying(game_mode::starts_flying(mode.0)),
         physics::Motion::default(),
         StepSmoothing::default(),
+        Crouch::default(),
         animation::Locomotion::default(),
         // Starts facing where it looks. Yaw only: the body never tilts.
         facing::BodyFacing::new(yaw),
-        Transform::from_translation(SPAWN_POSITION).with_rotation(Quat::from_rotation_y(yaw)),
+        Transform::from_translation(spawn).with_rotation(Quat::from_rotation_y(yaw)),
         WorldAssetRoot(asset_server.load(GltfAssetLabel::Scene(0).from_asset(MODEL_PATH))),
     ));
 }

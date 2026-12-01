@@ -13,14 +13,16 @@
 //! inside it. Every column within range loads its *entire* height —
 //! [`config::CHUNKS_ABOVE_SEA_LEVEL`] chunks above sea level down to
 //! [`config::CHUNKS_BELOW_SEA_LEVEL`] below it — regardless of which layer
-//! the player is actually standing on. See [`in_render_distance`] and
+//! the player is actually standing on. See [`column_in_range`] and
 //! [`in_vertical_range`].
 //!
-//! Generation runs on a background thread, not the frame that requests it:
-//! [`load_chunks_around_player`] only decides what's needed and spawns a
-//! task for each newly-wanted chunk; [`apply_generated_chunks`] picks up
-//! whichever tasks have finished, on any frame, and is what actually inserts
-//! them into [`LoadedChunks`] and fires [`ChunkLoaded`]. See [`PendingChunks`].
+//! Generation runs on a background thread, a whole column per task, not the
+//! frame that requests it: [`load_chunks_around_player`] decides what's
+//! needed when the player crosses into a new column and spawns a task for
+//! each newly-wanted column, nearest first; [`apply_generated_columns`]
+//! picks up finished ones — a few per frame, so the meshing that follows is
+//! spread out — inserts their chunks into [`LoadedChunks`], and fires
+//! [`ChunkLoaded`] for each. See [`PendingColumns`].
 //!
 //! `debug` (debug builds only) can freeze loading entirely for testing — see
 //! [`ChunkLock`].
@@ -31,6 +33,7 @@ mod chunk;
 mod debug;
 mod generation;
 mod playground;
+mod surface;
 
 use std::collections::HashMap;
 
@@ -106,6 +109,25 @@ impl LoadedChunks {
         }
     }
 
+    /// How far below `position` the nearest surface to stand on is, in blocks,
+    /// looking no further than `depth` down the column `position` is in.
+    /// `None` if there's nothing within that. Unloaded chunks count as solid,
+    /// as for collision.
+    pub(crate) fn ground_below(&self, position: Vec3, depth: f32) -> Option<f32> {
+        let (x, z) = (position.x.floor() as i32, position.z.floor() as i32);
+        let top = position.y.floor() as i32;
+        let bottom = (position.y - depth).floor() as i32;
+        (bottom..=top).rev().find_map(|y| {
+            self.collision_boxes(IVec3::new(x, y, z))
+                .iter()
+                .map(|part| y as f32 + part.max[1])
+                .filter(|&surface| surface <= position.y + 1e-3)
+                .reduce(f32::max)
+                .map(|surface| position.y - surface)
+                .filter(|&below| below <= depth)
+        })
+    }
+
     /// The block at integer world coordinate `block`, if its chunk is loaded.
     pub(crate) fn block(&self, block: IVec3) -> Option<Block> {
         let (chunk_pos, local) = ChunkPos::of_block(block);
@@ -169,16 +191,39 @@ const INITIALLY_LOCKED: bool = crate::config::debug::TESTING_TOOLS_ENABLED
 #[cfg(not(debug_assertions))]
 const INITIALLY_LOCKED: bool = false;
 
-/// Chunks currently being generated on a background thread, keyed by
-/// position so the same chunk is never queued twice while one attempt is
-/// still in flight.
+/// Chunk columns currently being generated on a background thread, keyed
+/// by column (chunk `x`, `z`) so the same column is never queued twice.
+/// Each task yields the column's chunks bottom to top.
 ///
-/// `generate` is a pure function with no ECS access (see `generation.rs`),
+/// Generation is a pure function with no ECS access (see `generation.rs`),
 /// so running it inside [`AsyncComputeTaskPool`] needs nothing from it but
-/// the `ChunkPos` — no world access to hand across the thread boundary, no
+/// the column — no world access to hand across the thread boundary, no
 /// synchronisation to get right.
 #[derive(Resource, Default)]
-struct PendingChunks(HashMap<ChunkPos, Task<Chunk>>);
+struct PendingColumns(HashMap<IVec2, Task<Vec<Chunk>>>);
+
+/// The chunk column the player was in when loading last ran: loading only
+/// has work to do when that changes.
+#[derive(Resource, Default)]
+struct LoadCenter(Option<IVec2>);
+
+/// Which world is generated: picked on the title screen — Play for the
+/// real world, Test World for the playground.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) enum WorldKind {
+    /// Rolling noise terrain: the real game world.
+    #[default]
+    Terrain,
+    /// A flat test ground with slab steps, slab platforms, stairs and a
+    /// full-block ledge near the spawn point, for trying out climbing and
+    /// the animation that goes with it.
+    Playground,
+}
+
+/// The [`WorldKind`] being played, set by the title screen before it enters
+/// the game. Read once per chunk queued for generation.
+#[derive(Resource, Clone, Copy, Default, Debug)]
+pub(crate) struct ActiveWorld(pub(crate) WorldKind);
 
 /// Owns chunk storage and generation.
 pub struct WorldPlugin;
@@ -186,7 +231,9 @@ pub struct WorldPlugin;
 impl Plugin for WorldPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<LoadedChunks>()
-            .init_resource::<PendingChunks>()
+            .init_resource::<ActiveWorld>()
+            .init_resource::<PendingColumns>()
+            .init_resource::<LoadCenter>()
             .init_resource::<ChunkLock>()
             .add_message::<ChunkLoaded>()
             .add_message::<ChunkUnloaded>()
@@ -202,7 +249,7 @@ impl Plugin for WorldPlugin {
                     // `Changed<Transform>` either (unlike the system above) —
                     // a background task can finish on a frame the player
                     // didn't move.
-                    apply_generated_chunks.run_if(in_state(GameState::InGame)),
+                    apply_generated_columns.run_if(in_state(GameState::InGame)),
                 ),
             )
             .add_systems(OnExit(GameState::InGame), clear_loaded_chunks);
@@ -212,38 +259,30 @@ impl Plugin for WorldPlugin {
     }
 }
 
+/// Whether a neighbouring chunk that isn't loaded should be treated as
+/// solid: anywhere inside the world or below its bottom (still generating,
+/// past the render distance, or under the world), but not above its top,
+/// which is open sky. The same rule as collision
+/// ([`LoadedChunks::collision_boxes`]); `render/` uses it so faces against
+/// ground that isn't loaded aren't drawn.
+pub(crate) fn solid_when_unloaded(pos: ChunkPos) -> bool {
+    pos.y < config::CHUNKS_ABOVE_SEA_LEVEL as i32
+}
+
+/// The height of the ground at world block column `(x, z)` in a `kind` of
+/// world, for placing the player on it.
+pub(crate) fn surface_height(kind: WorldKind, x: i32, z: i32) -> f32 {
+    match kind {
+        WorldKind::Terrain => generation::Terrain::new()
+            .height(f64::from(x), f64::from(z))
+            .floor() as f32,
+        WorldKind::Playground => playground::surface_height(x, z),
+    }
+}
+
 /// Run condition: whether [`ChunkLock`] currently allows loading/unloading.
 fn chunk_loading_unlocked(lock: Res<ChunkLock>) -> bool {
     !lock.0
-}
-
-/// Whether `pos` is within `radius` chunks of `center`, horizontally, and
-/// inside the world's fixed vertical extent (`above`/`below`, see
-/// [`in_vertical_range`]) — *not* relative to `center`'s own height. The
-/// player's column loads its whole height regardless of which layer they're
-/// standing on; only the horizontal distance is measured from them.
-///
-/// A circle (squared distance), not the bounding square: the square's
-/// corners are up to `radius * sqrt(2)` chunks away, about 27% more chunks
-/// loaded for the same nominal render distance, and they would pop in and
-/// out at an inconsistent distance depending on which direction the player
-/// is moving. Squared rather than an actual `sqrt` so this stays cheap
-/// across however many candidate chunks it's checked against.
-fn in_render_distance(
-    pos: ChunkPos,
-    center: ChunkPos,
-    radius: u32,
-    above: u32,
-    below: u32,
-) -> bool {
-    if !in_vertical_range(pos.y, above, below) {
-        return false;
-    }
-
-    let radius = radius as i32;
-    let dx = pos.x - center.x;
-    let dz = pos.z - center.z;
-    dx * dx + dz * dz <= radius * radius
 }
 
 /// Whether chunk-vertical-coordinate `y` falls within the world's fixed
@@ -258,115 +297,133 @@ fn in_vertical_range(y: i32, above: u32, below: u32) -> bool {
     (-(below as i32)..(above as i32)).contains(&y)
 }
 
-/// Queues generation for every not-yet-loaded, not-already-queued chunk
-/// within render distance of the player's current chunk, and drops every
-/// loaded or in-flight chunk that has fallen outside it.
+/// Queues generation for every not-yet-loaded, not-already-queued column
+/// within render distance of the player's column, nearest first, and drops
+/// every loaded or in-flight one that has fallen outside it.
+///
+/// Only does anything on a frame the player crossed into another chunk
+/// column ([`LoadCenter`]): until then nothing about what should be loaded
+/// can have changed. `Changed<Transform>` skips even that check while the
+/// player stands still, and through the whole of `Paused`.
 ///
 /// Eviction runs before queuing, so at the render-distance boundary neither
-/// map is ever briefly holding both an old and a new chunk in the same slot.
-/// Dropping a still-running [`Task`] cancels it — there's no point letting a
-/// chunk finish generating for a position the player has already left.
-///
-/// `Changed<Transform>` on the query, not just `With<Player>`: if the player
-/// hasn't moved, their chunk can't have changed, so there's nothing to load
-/// or evict. This is what makes the system free while `Paused` — the only
-/// systems that ever write to the player's `Transform` are gated on
-/// `Playing`, so it genuinely never changes while paused — and free while
-/// standing still. It doesn't distinguish moving from turning, since
-/// turning rotates the same `Transform`; that's a coarser saving than a
-/// hand-rolled "did the chunk actually change" check would give, but it's
-/// the query filter `CLAUDE.md` asks for reached for first.
+/// map is ever briefly holding both an old and a new column. Dropping a
+/// still-running [`Task`] cancels it.
 ///
 /// The player, not the camera: in third person the camera sits several
 /// blocks behind the player and can be in a different chunk. What should
 /// load is what's around the body walking through the world.
 fn load_chunks_around_player(
     mut world: ResMut<LoadedChunks>,
-    mut pending: ResMut<PendingChunks>,
+    mut pending: ResMut<PendingColumns>,
+    mut last_center: ResMut<LoadCenter>,
     mut unloaded: MessageWriter<ChunkUnloaded>,
+    active: Res<ActiveWorld>,
     player: Query<&Transform, (With<Player>, Changed<Transform>)>,
 ) {
     let Ok(transform) = player.single() else {
         return;
     };
-
-    let center = ChunkPos::containing(transform.translation);
-    let radius = config::RENDER_DISTANCE;
-    let above = config::CHUNKS_ABOVE_SEA_LEVEL;
-    let below = config::CHUNKS_BELOW_SEA_LEVEL;
+    let here = ChunkPos::containing(transform.translation);
+    let center = IVec2::new(here.x, here.z);
+    if last_center.0 == Some(center) {
+        return;
+    }
+    last_center.0 = Some(center);
+    let radius = config::RENDER_DISTANCE as i32;
 
     world.chunks.retain(|pos, _| {
-        let keep = in_render_distance(*pos, center, radius, above, below);
+        let keep = column_in_range(IVec2::new(pos.x, pos.z), center, radius);
         if !keep {
-            info!("world: unloading chunk {pos:?}");
             unloaded.write(ChunkUnloaded { pos: *pos });
         }
         keep
     });
     pending
         .0
-        .retain(|pos, _| in_render_distance(*pos, center, radius, above, below));
+        .retain(|&column, _| column_in_range(column, center, radius));
 
-    let radius = radius as i32;
+    // A column is loaded whole, so its bottom chunk stands for all of it.
+    let bottom = -(config::CHUNKS_BELOW_SEA_LEVEL as i32);
+    let mut wanted: Vec<IVec2> = (-radius..=radius)
+        .flat_map(|dx| (-radius..=radius).map(move |dz| center + IVec2::new(dx, dz)))
+        .filter(|&column| column_in_range(column, center, radius))
+        .filter(|column| {
+            !pending.0.contains_key(column)
+                && !world.chunks.contains_key(&ChunkPos {
+                    x: column.x,
+                    y: bottom,
+                    z: column.y,
+                })
+        })
+        .collect();
+    if wanted.is_empty() {
+        return;
+    }
+    wanted.sort_by_key(|&column| (column - center).length_squared());
+    debug!("world: queuing {} chunk columns", wanted.len());
+
+    let kind = active.0;
     let pool = AsyncComputeTaskPool::get();
-    for dx in -radius..=radius {
-        for dz in -radius..=radius {
-            // Every column within horizontal range loads its whole height —
-            // not just `center.y`, the layer the player happens to be on.
-            for y in -(below as i32)..(above as i32) {
-                let pos = ChunkPos {
-                    x: center.x + dx,
-                    y,
-                    z: center.z + dz,
-                };
-                if !in_render_distance(pos, center, radius as u32, above, below)
-                    || world.chunks.contains_key(&pos)
-                    || pending.0.contains_key(&pos)
-                {
-                    continue;
-                }
-
-                info!("world: queuing chunk {pos:?} for generation");
-                let task = pool.spawn(async move { generate(pos) });
-                pending.0.insert(pos, task);
-            }
-        }
+    for column in wanted {
+        let task = pool.spawn(async move { generate_column(kind, column) });
+        pending.0.insert(column, task);
     }
 }
 
-/// Builds the chunk at `pos` for whichever world [`config::WORLD`] picks.
-/// Pure, so it runs on a background thread.
-fn generate(pos: ChunkPos) -> Chunk {
-    match config::WORLD {
-        config::WorldKind::Terrain => generation::generate(pos),
-        config::WorldKind::Playground => playground::generate(pos),
+/// Whether chunk column `column` is within `radius` columns of `center`: a
+/// circle by squared distance, not the bounding square, whose corners are
+/// `radius * sqrt(2)` away and would load about 27% more for nothing.
+fn column_in_range(column: IVec2, center: IVec2, radius: i32) -> bool {
+    (column - center).length_squared() <= radius * radius
+}
+
+/// Builds every chunk of `column` for the `kind` of world being played,
+/// bottom to top. Pure, so it runs on a background thread.
+fn generate_column(kind: WorldKind, column: IVec2) -> Vec<Chunk> {
+    match kind {
+        WorldKind::Terrain => generation::generate_column(column.x, column.y),
+        WorldKind::Playground => playground::generate_column(column.x, column.y),
     }
 }
 
-/// Picks up whichever queued chunks have finished generating, inserts them
-/// into [`LoadedChunks`], and fires [`ChunkLoaded`] for each.
+/// Picks up finished columns — at most
+/// [`config::COLUMNS_LOADED_PER_FRAME`] — inserts their chunks into
+/// [`LoadedChunks`], and fires [`ChunkLoaded`] for each.
 ///
-/// Polls every pending task once, collecting finished ones into a plain
-/// `Vec` before touching [`PendingChunks`] again — removing a finished
-/// entry while still iterating the map it came from isn't possible in safe
-/// Rust, and polling an already-finished task a second time isn't something
-/// a future's contract promises to handle.
-fn apply_generated_chunks(
+/// A task is polled until it has finished and then never again (it's
+/// removed), since polling a finished task a second time isn't something a
+/// future's contract promises to handle.
+fn apply_generated_columns(
     mut world: ResMut<LoadedChunks>,
-    mut pending: ResMut<PendingChunks>,
+    mut pending: ResMut<PendingColumns>,
     mut loaded: MessageWriter<ChunkLoaded>,
 ) {
-    let finished: Vec<(ChunkPos, Chunk)> = pending
-        .0
-        .iter_mut()
-        .filter_map(|(&pos, task)| block_on(poll_once(task)).map(|chunk| (pos, chunk)))
-        .collect();
+    if pending.0.is_empty() {
+        return;
+    }
+    let mut finished = Vec::with_capacity(config::COLUMNS_LOADED_PER_FRAME);
+    for (&column, task) in pending.0.iter_mut() {
+        if finished.len() == config::COLUMNS_LOADED_PER_FRAME {
+            break;
+        }
+        if let Some(chunks) = block_on(poll_once(task)) {
+            finished.push((column, chunks));
+        }
+    }
 
-    for (pos, chunk) in finished {
-        pending.0.remove(&pos);
-        info!("world: generated chunk {pos:?}");
-        world.insert(pos, chunk);
-        loaded.write(ChunkLoaded { pos });
+    let bottom = -(config::CHUNKS_BELOW_SEA_LEVEL as i32);
+    for (column, chunks) in finished {
+        pending.0.remove(&column);
+        for (y, chunk) in (bottom..).zip(chunks) {
+            let pos = ChunkPos {
+                x: column.x,
+                y,
+                z: column.y,
+            };
+            world.insert(pos, chunk);
+            loaded.write(ChunkLoaded { pos });
+        }
     }
 }
 
@@ -375,9 +432,14 @@ fn apply_generated_chunks(
 /// anything still generating — otherwise a task from a previous visit to
 /// `InGame` could finish after this one starts and insert into the fresh
 /// [`LoadedChunks`] as if it belonged there.
-fn clear_loaded_chunks(mut world: ResMut<LoadedChunks>, mut pending: ResMut<PendingChunks>) {
+fn clear_loaded_chunks(
+    mut world: ResMut<LoadedChunks>,
+    mut pending: ResMut<PendingColumns>,
+    mut last_center: ResMut<LoadCenter>,
+) {
     *world = LoadedChunks::default();
     pending.0.clear();
+    last_center.0 = None;
 }
 
 #[cfg(test)]
@@ -389,32 +451,42 @@ mod tests {
     }
 
     #[test]
-    fn the_center_chunk_is_always_in_range() {
-        assert!(in_render_distance(pos(0, 0, 0), pos(0, 0, 0), 0, 1, 1));
+    fn the_center_column_is_always_in_range() {
+        assert!(column_in_range(IVec2::ZERO, IVec2::ZERO, 0));
     }
 
     #[test]
     fn a_square_corner_is_excluded_by_the_circular_radius() {
         // At radius 1 the bounding square would include (1, 1), but it's
-        // sqrt(2) chunks away — outside a radius-1 circle.
-        assert!(!in_render_distance(pos(1, 0, 1), pos(0, 0, 0), 1, 1, 1));
+        // sqrt(2) columns away — outside a radius-1 circle.
+        assert!(!column_in_range(IVec2::new(1, 1), IVec2::ZERO, 1));
     }
 
     #[test]
     fn a_straight_edge_at_exactly_the_radius_is_included() {
-        assert!(in_render_distance(pos(1, 0, 0), pos(0, 0, 0), 1, 1, 1));
+        assert!(column_in_range(IVec2::new(1, 0), IVec2::ZERO, 1));
     }
 
     #[test]
-    fn one_chunk_past_the_radius_is_excluded() {
-        assert!(!in_render_distance(pos(2, 0, 0), pos(0, 0, 0), 1, 1, 1));
+    fn one_column_past_the_radius_is_excluded() {
+        assert!(!column_in_range(IVec2::new(2, 0), IVec2::ZERO, 1));
     }
 
     #[test]
-    fn render_distance_is_independent_of_the_players_own_height() {
-        // The player standing on y = 5 doesn't shift which vertical layers
-        // are in range — it's a fixed world extent, not a radius around them.
-        assert!(in_render_distance(pos(0, 0, 0), pos(0, 5, 0), 0, 1, 1));
+    fn unloaded_ground_counts_as_solid_but_the_sky_above_the_world_does_not() {
+        let top = config::CHUNKS_ABOVE_SEA_LEVEL as i32;
+        let below = -(config::CHUNKS_BELOW_SEA_LEVEL as i32);
+        assert!(solid_when_unloaded(pos(0, 0, 0)));
+        assert!(solid_when_unloaded(pos(0, below - 1, 0)));
+        assert!(!solid_when_unloaded(pos(0, top, 0)));
+    }
+
+    #[test]
+    fn every_world_gives_each_column_one_chunk_per_layer() {
+        let layers = (config::CHUNKS_ABOVE_SEA_LEVEL + config::CHUNKS_BELOW_SEA_LEVEL) as usize;
+        for kind in [WorldKind::Terrain, WorldKind::Playground] {
+            assert_eq!(generate_column(kind, IVec2::new(0, 0)).len(), layers);
+        }
     }
 
     #[test]
@@ -456,10 +528,24 @@ mod tests {
     }
 
     #[test]
+    fn the_ground_below_is_measured_to_the_top_of_what_is_there() {
+        let mut world = LoadedChunks::default();
+        let mut chunk = Chunk::empty();
+        chunk.set_block(UVec3::new(1, 2, 1), Block::Stone);
+        chunk.set_block(UVec3::new(3, 2, 1), Block::Slab);
+        world.insert(pos(0, 0, 0), chunk);
+
+        let above = |x: f32| Vec3::new(x, 10.0, 1.5);
+        assert!((world.ground_below(above(1.5), 20.0).unwrap() - 7.0).abs() < 1e-4);
+        assert!((world.ground_below(above(3.5), 20.0).unwrap() - 7.5).abs() < 1e-4);
+        assert_eq!(world.ground_below(above(1.5), 5.0), None);
+    }
+
+    #[test]
     fn a_loaded_chunk_answers_from_its_own_blocks() {
         let mut world = LoadedChunks::default();
         let mut chunk = Chunk::empty();
-        chunk.set_block(UVec3::new(1, 2, 3), Block::Solid);
+        chunk.set_block(UVec3::new(1, 2, 3), Block::Stone);
         chunk.set_block(UVec3::new(4, 2, 3), Block::Slab);
         world.insert(pos(0, 0, 0), chunk);
 

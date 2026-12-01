@@ -22,6 +22,7 @@ use bevy::prelude::*;
 use bevy::window::Monitor;
 
 use crate::player::Player;
+use crate::render::WaterSurface;
 use crate::world::ChunkPos;
 
 /// One kind of entity the census tells apart.
@@ -34,10 +35,14 @@ pub(super) struct Category {
 }
 
 /// Every category, highest priority first. See the module docs.
-pub(super) const CATEGORIES: [Category; 15] = [
+pub(super) const CATEGORIES: [Category; 16] = [
     Category {
         label: "Chunk meshes",
         component: |components| components.valid_component_id::<ChunkPos>(),
+    },
+    Category {
+        label: "Water surfaces",
+        component: |components| components.valid_component_id::<WaterSurface>(),
     },
     Category {
         label: "Player",

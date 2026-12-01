@@ -26,6 +26,12 @@ use camera_world::WorldCameraPlugin;
 // camera sees.
 pub(crate) use camera_world::WorldCamera;
 
+/// The system that puts the world camera in place each frame (in
+/// `PostUpdate`, before transforms propagate). Anything that has to follow
+/// the camera — the sky — runs after it.
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct PlaceWorldCamera;
+
 /// Registers every camera.
 pub struct CameraPlugin;
 

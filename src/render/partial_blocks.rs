@@ -14,6 +14,7 @@
 
 use bevy::prelude::*;
 
+use super::palette::shaped_color;
 use crate::config::world as config;
 use crate::world::{Block, BlockBox, Chunk, ChunkPos, LoadedChunks};
 
@@ -24,6 +25,8 @@ pub(super) struct Quads {
     pub(super) positions: Vec<[f32; 3]>,
     pub(super) normals: Vec<[f32; 3]>,
     pub(super) uvs: Vec<[f32; 2]>,
+    /// Linear RGBA per vertex: the block's colour.
+    pub(super) colors: Vec<[f32; 4]>,
 }
 
 impl Quads {
@@ -75,6 +78,10 @@ pub(super) fn push_partial_blocks(
     world: &LoadedChunks,
     quads: &mut Quads,
 ) {
+    // Generated terrain has none: skip the scan of every block outright.
+    if !chunk.has_partial_blocks() {
+        return;
+    }
     let size = config::CHUNK_SIZE;
     let origin = pos.origin().as_ivec3();
     for y in 0..size {
@@ -211,6 +218,7 @@ fn push_face(part: &BlockBox, face: Face, corner: Vec3, quads: &mut Quads) {
     quads
         .uvs
         .extend([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]);
+    quads.colors.extend([shaped_color(); 4]);
 }
 
 /// Index list for `count` quads stored four vertices each from `first`:

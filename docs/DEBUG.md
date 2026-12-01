@@ -69,7 +69,8 @@ wins, so every entity is counted exactly once):
 
 | Kind | What it is |
 | --- | --- |
-| `Chunk meshes` | One per loaded chunk that has something to draw. `Chunks loaded` minus this is the chunks that are all air or fully buried, which get no entity. |
+| `Chunk meshes` | One per loaded chunk that has terrain to draw. `Chunks loaded` minus this is the chunks that are all air, all water or fully buried, which get no terrain entity. |
+| `Water surfaces` | One per loaded chunk with a water surface to draw: the see-through top of the sea. |
 | `Player` | The player. |
 | `Windows` | The game window, plus the debug window while it is open. |
 | `Monitors` | One per screen attached to the machine. Bevy's. |

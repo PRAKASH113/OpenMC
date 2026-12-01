@@ -2,7 +2,7 @@
 //!
 //! Each file is one control — [`look`] turns the mouse into where the player
 //! looks, [`movement`] turns keys into what the player wants to do (walk,
-//! jump, fly), and [`cursor`] captures the mouse so looking works. They all steer the player, which lives in
+//! jump, fly), [`attack`] turns the mouse button into punches, and [`cursor`] captures the mouse so looking works. They all steer the player, which lives in
 //! [`crate::player`]; that module owns the player, this one owns the
 //! controls. The camera follows the player on its own (`camera::follow`) and
 //! is never touched from here.
@@ -20,6 +20,7 @@
 //! makes pausing freeze the player (and so the view) rather than draw an
 //! overlay over a world that is still moving.
 
+mod attack;
 mod cursor;
 mod look;
 mod movement;
@@ -41,7 +42,7 @@ impl Plugin for GameInputPlugin {
         // before the player's physics, so it acts on this frame's keys.
         app.add_systems(
             Update,
-            (look::look, movement::read_movement)
+            (look::look, movement::read_movement, attack::read_attack)
                 .chain()
                 .before(PlayerPhysics)
                 .run_if(in_state(InGameState::Playing)),

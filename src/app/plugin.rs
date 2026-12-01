@@ -10,6 +10,7 @@ use crate::camera::CameraPlugin;
 use crate::input::GameInputPlugin;
 use crate::player::PlayerPlugin;
 use crate::render::RenderPlugin;
+use crate::sky::SkyPlugin;
 use crate::states::GameStatePlugin;
 use crate::ui::GameUiPlugin;
 use crate::utils::log::log_plugin;
@@ -92,6 +93,7 @@ impl Plugin for AppPlugin {
             WindowControlPlugin,
             WorldPlugin,
             RenderPlugin,
+            SkyPlugin,
         ));
 
         // Bevy's own wireframe rendering — debug builds only, alongside the

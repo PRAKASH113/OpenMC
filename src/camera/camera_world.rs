@@ -14,6 +14,7 @@ use bevy::prelude::*;
 use bevy::render::view::Msaa;
 use bevy::transform::TransformSystems;
 
+use super::PlaceWorldCamera;
 use super::follow::follow_player;
 // Aliased: inside `crate::camera`, a bare `camera::` would read as this
 // module rather than `crate::config::camera`.
@@ -44,6 +45,7 @@ impl Plugin for WorldCameraPlugin {
             .add_systems(
                 PostUpdate,
                 follow_player
+                    .in_set(PlaceWorldCamera)
                     .before(TransformSystems::Propagate)
                     .run_if(in_state(GameState::InGame)),
             );

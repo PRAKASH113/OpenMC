@@ -234,3 +234,145 @@ pub const STEP_SMOOTHING_RATE: f32 = 14.0;
 /// How far the leading knee lifts to climb a step, in degrees, at the moment
 /// of stepping up. The hip lifts by half as much.
 pub const CLIMB_KNEE_LIFT_DEGREES: f32 = 60.0;
+
+// ---- falling and idling
+
+/// How far a fall has to drop, in blocks, before the arms start spreading
+/// out for balance. A jump comes down about 1.2 blocks, so jumping on flat
+/// ground and stepping off a single block barely spread them.
+pub const FALL_SPREAD_START_HEIGHT: f32 = 1.5;
+
+/// How far a fall has to drop, in blocks, for the arms to spread all the
+/// way ([`FALL_ARM_SPREAD_DEGREES`]).
+pub const FALL_SPREAD_FULL_HEIGHT: f32 = 12.0;
+
+/// Standing still, how long the body waits before maybe doing something —
+/// stretching, tapping a foot, looking at a hand — in seconds. A random wait
+/// between this and [`IDLE_MAX_SECONDS`], fresh each time.
+pub const IDLE_MIN_SECONDS: f32 = 8.0;
+
+/// The longest wait between idle actions, in seconds.
+pub const IDLE_MAX_SECONDS: f32 = 20.0;
+
+/// When a wait runs out, the chance an idle action actually plays, `0` to
+/// `1`. Otherwise the body just keeps standing and waits again, so actions
+/// stay occasional rather than back to back.
+pub const IDLE_ACTION_CHANCE: f32 = 0.6;
+
+/// One breath in and out while standing still, in seconds.
+pub const BREATH_SECONDS: f32 = 4.2;
+
+/// How far the chest rises with each breath, in degrees. Subtle.
+pub const BREATH_DEGREES: f32 = 2.0;
+
+// ---- running jumps
+
+/// A running jump becomes a leap: the leg swinging forward at take-off
+/// reaches forward by this much at the hip, in degrees, the other back by
+/// three quarters of it. Scaled by how fast the jump was.
+pub const LEAP_HIP_DEGREES: f32 = 40.0;
+
+/// How far the back leg's knee folds in a leap, heel kicked up, in degrees.
+/// The front knee folds a little over half as much.
+pub const LEAP_KNEE_DEGREES: f32 = 75.0;
+
+// ---- flying
+
+/// How quickly the flying pose takes over, and lets go, per second.
+pub const FLY_BLEND_RATE: f32 = 6.0;
+
+/// How quickly the body leans into a new direction of flight, per second.
+/// Slower than walking: a flying body swings round like it has weight.
+pub const FLY_LEAN_RATE: f32 = 4.0;
+
+/// How far the body leans into its direction of flight at flying speed, in
+/// degrees. It pivots at the chest, so the legs swing out behind.
+pub const FLY_LEAN_DEGREES: f32 = 35.0;
+
+/// How far it leans at full sprint-flying speed, in degrees: close to
+/// horizontal.
+pub const FLY_SPRINT_LEAN_DEGREES: f32 = 70.0;
+
+/// When the body starts moving in the air, the chance it bends one knee —
+/// the one on the side it's heading toward — until it stops, `0` to `1`.
+pub const FLY_KNEE_CHANCE: f32 = 0.5;
+
+/// How far that knee folds, in degrees. Its hip lifts a bit over half as
+/// much.
+pub const FLY_KNEE_DEGREES: f32 = 95.0;
+
+/// Rising fast, one knee pulls up high and the arms go down and out — a
+/// launch. How far the knee folds at full launch, in degrees.
+pub const FLY_LAUNCH_KNEE_DEGREES: f32 = 105.0;
+
+/// The rising speed, in blocks per second, that gives a full launch pose.
+/// Flying up is 12.
+pub const FLY_LAUNCH_SPEED: f32 = 10.0;
+
+/// How far the body rolls into a turn at most, in degrees.
+pub const FLY_BANK_DEGREES: f32 = 25.0;
+
+/// One slow float up and down, hovering, in seconds.
+pub const FLY_HOVER_SECONDS: f32 = 2.6;
+
+/// How far the body floats up and down hovering, in blocks.
+pub const FLY_HOVER_BOB: f32 = 0.05;
+
+/// The falling speed, in blocks per second, that gives a full dive: the body
+/// pointing head-first along its path, arms swept back. Flying down is 12.
+pub const FLY_DIVE_SPEED: f32 = 10.0;
+
+/// No dive within this many blocks of the ground: flying down that low keeps
+/// the body upright, and a dive from higher eases out on the way down, so it
+/// arrives ready for a soft landing.
+pub const FLY_DIVE_MIN_HEIGHT: f32 = 4.0;
+
+/// Rising fast for this many seconds turns the launch pose into a soar: body
+/// straight up, legs together, one fist overhead.
+pub const FLY_SOAR_AFTER_SECONDS: f32 = 2.0;
+
+/// Touching down out of flight squats no harder than this, `0` to `1` of the
+/// hardest landing: a flier sets down, it doesn't crash.
+pub const FLY_LANDING_MAX_IMPACT: f32 = 0.3;
+
+// ---- sneaking
+
+/// How far the hips drop when sneaking, in blocks. The knees and hips bend
+/// to keep the feet planted.
+pub const SNEAK_DROP: f32 = 0.15;
+
+/// How far the back hunches forward when sneaking, in degrees. The head
+/// tilts most of the way back up, to keep looking ahead.
+pub const SNEAK_LEAN_DEGREES: f32 = 20.0;
+
+/// How quickly the body crouches down and stands back up, per second.
+pub const SNEAK_BLEND_RATE: f32 = 12.0;
+
+/// Height of the collision box while crouched, in blocks: low enough to
+/// sneak under a 1.5-block gap. Letting go of sneak under a ceiling keeps
+/// the player crouched until there's room to stand.
+pub const CROUCHED_HITBOX_HEIGHT: f32 = 1.5;
+
+/// Sneaking on the ground never walks off a drop deeper than this, in
+/// blocks: the player stops at the edge instead and slides along it.
+/// Over half a block, so stepping down off a slab or stair still works.
+pub const SNEAK_EDGE_DEPTH: f32 = 0.6;
+
+/// How far the third-person camera's pivot lowers when fully crouched, in
+/// blocks — the head drops further than the hips, since the back hunches.
+pub const SNEAK_CAMERA_DROP: f32 = 0.3;
+
+// ---- punching
+
+/// How long one full punch (a click) takes, wind-up to recovery, seconds.
+pub const PUNCH_CROSS_SECONDS: f32 = 0.4;
+
+/// How long one jab takes while the button is held, seconds: holding
+/// punches at about four a second.
+pub const PUNCH_JAB_SECONDS: f32 = 0.25;
+
+/// How far the body twists into a full punch, degrees. A jab twists less.
+pub const PUNCH_TWIST_DEGREES: f32 = 25.0;
+
+/// How quickly the fists come up to guard and drop again, per second.
+pub const PUNCH_GUARD_BLEND_RATE: f32 = 10.0;

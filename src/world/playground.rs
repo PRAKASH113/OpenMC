@@ -120,16 +120,50 @@ fn column(x: i32, z: i32) -> Column {
     Column::EMPTY
 }
 
+/// Every chunk of the playground column at chunk `(column_x, column_z)`,
+/// bottom to top — one per layer of the world.
+pub(super) fn generate_column(column_x: i32, column_z: i32) -> Vec<Chunk> {
+    let below = config::CHUNKS_BELOW_SEA_LEVEL as i32;
+    let above = config::CHUNKS_ABOVE_SEA_LEVEL as i32;
+    (-below..above)
+        .map(|y| {
+            generate(ChunkPos {
+                x: column_x,
+                y,
+                z: column_z,
+            })
+        })
+        .collect()
+}
+
+/// The height of the top of whatever stands at world `(x, z)`, counting a
+/// slab or stair cap as a full block: somewhere to put the player down.
+pub(super) fn surface_height(x: i32, z: i32) -> f32 {
+    let column = column(x, z);
+    let cap = if column.cap == Block::Air { 0 } else { 1 };
+    (column.full + cap) as f32
+}
+
 /// Builds the playground chunk at `pos`.
-pub(super) fn generate(pos: ChunkPos) -> Chunk {
+fn generate(pos: ChunkPos) -> Chunk {
     let size = config::CHUNK_SIZE;
     let mut chunk = Chunk::empty();
     let bottom = pos.y * size as i32;
 
-    // Below the ground: solid through and through.
-    if bottom + size as i32 <= 0 {
-        chunk.fill_below_height(size, Block::Solid);
+    // Below the ground: the layer just under the surface is grass on top of
+    // dirt, like the generated world's; deeper is stone. The structures
+    // above are stone, so they stand out from the lawn.
+    if bottom + size as i32 == 0 {
+        chunk.fill_below_height(size - 1, Block::Dirt);
+        for x in 0..size {
+            for z in 0..size {
+                chunk.set_block(UVec3::new(x, size - 1, z), Block::Grass);
+            }
+        }
         return chunk;
+    }
+    if bottom + size as i32 <= 0 {
+        return Chunk::filled(Block::Stone);
     }
     // The ground's surface is at 0, so only the chunk starting there has
     // structures; anything higher is air.
@@ -144,7 +178,7 @@ pub(super) fn generate(pos: ChunkPos) -> Chunk {
             let world_z = origin.z as i32 + z as i32;
             let column = column(world_x, world_z);
             for y in 0..column.full.min(size) {
-                chunk.set_block(UVec3::new(x, y, z), Block::Solid);
+                chunk.set_block(UVec3::new(x, y, z), Block::Stone);
             }
             if column.cap != Block::Air && column.full < size {
                 chunk.set_block(UVec3::new(x, column.full, z), column.cap);
@@ -175,9 +209,10 @@ mod tests {
     }
 
     #[test]
-    fn the_ground_is_solid_below_zero_and_open_above() {
-        assert_eq!(block_at(20, -1, 20), Block::Solid);
-        assert_eq!(block_at(20, -20, 20), Block::Solid);
+    fn the_ground_is_grass_on_dirt_on_stone_and_open_above() {
+        assert_eq!(block_at(20, -1, 20), Block::Grass);
+        assert_eq!(block_at(20, -20, 20), Block::Dirt);
+        assert_eq!(block_at(20, -40, 20), Block::Stone);
         assert_eq!(block_at(20, 0, 20), Block::Air);
         assert_eq!(block_at(20, 40, 20), Block::Air);
     }
@@ -187,22 +222,22 @@ mod tests {
         // First step: one slab on the ground.
         assert_eq!(block_at(-10, 0, 3), Block::Slab);
         // Second: one full block.
-        assert_eq!(block_at(-9, 0, 3), Block::Solid);
+        assert_eq!(block_at(-9, 0, 3), Block::Stone);
         assert_eq!(block_at(-9, 1, 3), Block::Air);
         // Third: a full block with a slab on top.
         assert_eq!(block_at(-8, 1, 3), Block::Slab);
         // The platform at the end.
-        assert_eq!(block_at(-1, 3, 3), Block::Solid);
+        assert_eq!(block_at(-1, 3, 3), Block::Stone);
         assert_eq!(block_at(-1, 4, 3), Block::Air);
     }
 
     #[test]
     fn the_stairs_lane_climbs_one_block_per_stair() {
         assert_eq!(block_at(-10, 0, -3), Block::Stairs(Facing::East));
-        assert_eq!(block_at(-9, 0, -3), Block::Solid);
+        assert_eq!(block_at(-9, 0, -3), Block::Stone);
         assert_eq!(block_at(-9, 1, -3), Block::Stairs(Facing::East));
         assert_eq!(block_at(-7, 3, -3), Block::Stairs(Facing::East));
-        assert_eq!(block_at(-5, 3, -3), Block::Solid);
+        assert_eq!(block_at(-5, 3, -3), Block::Stone);
     }
 
     /// A column's height in half-blocks, slab caps counted.
@@ -242,13 +277,13 @@ mod tests {
         assert_eq!(block_at(0, 0, -10), Block::Stairs(Facing::North));
         assert_eq!(block_at(-2, 0, -12), Block::Stairs(Facing::East));
         assert_eq!(block_at(2, 0, -12), Block::Stairs(Facing::West));
-        assert_eq!(block_at(0, 0, -12), Block::Solid);
+        assert_eq!(block_at(0, 0, -12), Block::Stone);
         assert_eq!(block_at(0, 1, -12), Block::Air);
     }
 
     #[test]
     fn the_ledge_is_one_full_block() {
-        assert_eq!(block_at(0, 0, 8), Block::Solid);
+        assert_eq!(block_at(0, 0, 8), Block::Stone);
         assert_eq!(block_at(0, 1, 8), Block::Air);
     }
 }

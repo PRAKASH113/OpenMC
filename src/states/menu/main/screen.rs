@@ -1,4 +1,5 @@
-//! The title screen: the game's name over a column of buttons.
+//! The title screen: the game's name over a column of buttons — Play for
+//! the real world, Test World for the playground, and Settings.
 //!
 //! The buttons' look comes from [`crate::ui`]; what each one does is this
 //! screen's business, carried by [`MainMenuAction`].
@@ -8,6 +9,7 @@ use bevy::prelude::*;
 use crate::config::window;
 use crate::states::{GameState, MenuState};
 use crate::ui::{self, Activate, ButtonKind, theme};
+use crate::world::{ActiveWorld, WorldKind};
 
 /// Marks this screen's entities so they can be cleared on exit.
 #[derive(Component)]
@@ -16,8 +18,10 @@ pub(super) struct MainMenuScreen;
 /// What a button on this screen does when pressed.
 #[derive(Component, Clone, Copy, Debug)]
 pub(super) enum MainMenuAction {
-    /// Start a world.
+    /// Start the real, generated world.
     Play,
+    /// Start the test world: flat, with slabs, stairs and a ledge.
+    TestWorld,
     /// Open the settings screen.
     Settings,
 }
@@ -83,6 +87,10 @@ pub(super) fn spawn(mut commands: Commands) {
                         MainMenuAction::Play
                     ),
                     (
+                        ui::button("Test World", ButtonKind::Secondary),
+                        MainMenuAction::TestWorld,
+                    ),
+                    (
                         ui::button("Settings", ButtonKind::Secondary),
                         MainMenuAction::Settings,
                     ),
@@ -110,12 +118,20 @@ pub(super) fn handle_actions(
     actions: Query<&MainMenuAction>,
     mut game: ResMut<NextState<GameState>>,
     mut menu: ResMut<NextState<MenuState>>,
+    mut world: ResMut<ActiveWorld>,
 ) {
     let Ok(action) = actions.get(activate.entity) else {
         return;
     };
     match action {
-        MainMenuAction::Play => game.set(GameState::InGame),
+        MainMenuAction::Play => {
+            world.0 = WorldKind::Terrain;
+            game.set(GameState::InGame);
+        }
+        MainMenuAction::TestWorld => {
+            world.0 = WorldKind::Playground;
+            game.set(GameState::InGame);
+        }
         MainMenuAction::Settings => menu.set(MenuState::Settings),
     }
 }

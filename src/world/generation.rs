@@ -1,212 +1,262 @@
-//! Turning a chunk position into its blocks.
+//! Turning a chunk column into its blocks: the generated terrain.
 //!
-//! A single-octave-summed (fBm) noise heightmap: every `(x, z)` column gets
-//! its own surface height, sampled in *world* space so neighbouring chunks'
-//! terrain lines up at the seam instead of each chunk looking like an
-//! island. The surface is centred on sea level — absolute world height
-//! `0`, the boundary between chunk `y = 0` and chunk `y = -1` — and never
-//! strays more than [`config::TERRAIN_AMPLITUDE`] blocks above or below it.
+//! The surface is a heightmap built from several noise fields layered
+//! together, each answering one question about a place:
 //!
-//! That bound means most loaded chunks need no noise sampled at all: a
-//! chunk entirely below the band is solid rock through and through, and one
-//! entirely above it is solid air, both trivial. Only a chunk whose range
-//! actually overlaps the band costs a noise sample per column — see
-//! [`generate`].
+//! - **Continents** — very broad: is this low ground (basins that will be
+//!   seas once there's water) or high inland ground? Turned into a base
+//!   height through [`config::CONTINENT_HEIGHTS`], a curve, so plains are
+//!   wide and coasts are short slopes rather than everything being a ramp.
+//! - **Erosion** — broad: is this land worn flat or rugged? Low erosion
+//!   inland is where mountains rise.
+//! - **Mountains** — ridged noise, sharp crests and long spurs, scaled by
+//!   how mountainous erosion and continents make a place.
+//! - **Hills** — rolling ground everywhere, calmer where it's flat and
+//!   under the mountains.
+//! - **Detail** — small bumps, so nothing is perfectly smooth.
+//!
+//! All of them are sampled through a **domain warp** — the position pushed
+//! around by two more low-frequency noises first — which bends coastlines
+//! and ridges into natural curves instead of the blobby, grid-aligned look
+//! raw noise has.
+//!
+//! Everything is sampled in world space, so neighbouring chunks line up at
+//! the seam. A whole column of chunks is generated at once
+//! ([`generate_column`]) so its heightmap is worked out once, not once per
+//! chunk. What the ground is made of at each height — grass, dirt, stone,
+//! sand, snow, water — is `surface`'s job; this only decides how high it
+//! is, and how steep.
 
-use bevy::prelude::UVec3;
-use noise::{Fbm, NoiseFn, Perlin};
+use noise::{Fbm, MultiFractal, NoiseFn, Perlin, RidgedMulti};
 
-use super::block::Block;
-use super::chunk::{Chunk, ChunkPos};
+use super::chunk::Chunk;
+use super::surface::{Column, chunks_from_columns, column, jitter};
 use crate::config::world as config;
 
-/// Builds the chunk at `pos`.
-///
-/// A pure function — no ECS, no I/O — so it is unit-testable directly and
-/// safe to run off the main thread (see `world::PendingChunks`) without
-/// touching anything else.
-pub(super) fn generate(pos: ChunkPos) -> Chunk {
-    let size = config::CHUNK_SIZE;
-    let amplitude = config::TERRAIN_AMPLITUDE;
-    let chunk_bottom = pos.y as f64 * size as f64;
-    let chunk_top = chunk_bottom + size as f64;
+/// The terrain's noise fields, built once per column (they're cheap to
+/// build, and holding no shared state keeps generation a pure function of
+/// position).
+pub(super) struct Terrain {
+    warp_x: Fbm<Perlin>,
+    warp_z: Fbm<Perlin>,
+    continents: Fbm<Perlin>,
+    erosion: Fbm<Perlin>,
+    mountains: RidgedMulti<Perlin>,
+    hills: Fbm<Perlin>,
+    detail: Fbm<Perlin>,
+}
 
-    // Trivial cases first: a chunk entirely below the band the surface can
-    // reach is solid rock through and through; entirely above it, solid
-    // air. Neither needs a noise sample — most of the world will be one of
-    // these two once `CHUNKS_ABOVE_SEA_LEVEL`/`_BELOW_SEA_LEVEL` are large,
-    // since the band is a fixed height regardless of how tall the world is.
-    if chunk_top <= -amplitude {
-        let mut chunk = Chunk::empty();
-        chunk.fill_below_height(size, Block::Solid);
-        return chunk;
-    }
-    if chunk_bottom >= amplitude {
-        return Chunk::empty();
-    }
-
-    // This chunk's range overlaps the band. Whatever part of it falls
-    // below the band (there may be none, if this chunk starts above sea
-    // level) is still unconditionally solid regardless of the noise, so
-    // it's bulk-filled the same way as the fully-solid case above — only
-    // the overlapping band itself needs a per-column sample.
-    let guaranteed_solid_height = (-amplitude - chunk_bottom).clamp(0.0, size as f64) as u32;
-    let mut chunk = Chunk::empty();
-    chunk.fill_below_height(guaranteed_solid_height, Block::Solid);
-
-    let noise = terrain_noise();
-    let origin = pos.origin();
-
-    for x in 0..size {
-        for z in 0..size {
-            let world_x = origin.x as f64 + x as f64;
-            let world_z = origin.z as f64 + z as f64;
-            let surface = terrain_surface(&noise, amplitude, world_x, world_z);
-            let local_height = (surface - chunk_bottom).clamp(0.0, size as f64) as u32;
-
-            for y in guaranteed_solid_height..local_height {
-                chunk.set_block(UVec3::new(x, y, z), Block::Solid);
-            }
+impl Terrain {
+    /// The terrain for [`config::TERRAIN_SEED`]. Each field gets its own
+    /// seed, so none of them line up with another.
+    pub(super) fn new() -> Self {
+        let seed = config::TERRAIN_SEED;
+        let fbm = |offset: u32, frequency: f64, octaves: usize| {
+            Fbm::<Perlin>::new(seed.wrapping_add(offset))
+                .set_frequency(frequency)
+                .set_octaves(octaves)
+        };
+        Self {
+            warp_x: fbm(1, config::WARP_FREQUENCY, 2),
+            warp_z: fbm(2, config::WARP_FREQUENCY, 2),
+            continents: fbm(3, config::CONTINENT_FREQUENCY, 4),
+            erosion: fbm(4, config::EROSION_FREQUENCY, 3),
+            mountains: RidgedMulti::<Perlin>::new(seed.wrapping_add(5))
+                .set_frequency(config::MOUNTAIN_FREQUENCY)
+                .set_octaves(5),
+            hills: fbm(6, config::HILL_FREQUENCY, 3),
+            detail: fbm(7, config::DETAIL_FREQUENCY, 2),
         }
     }
 
-    chunk
+    /// The surface's absolute height at world `(x, z)`, in blocks: the
+    /// column is solid below it and air above.
+    pub(super) fn height(&self, x: f64, z: f64) -> f64 {
+        let point = [x, z];
+        let warped = [
+            x + self.warp_x.get(point) * config::WARP_STRENGTH,
+            z + self.warp_z.get(point) * config::WARP_STRENGTH,
+        ];
+        let continent = spread(self.continents.get(warped));
+        let erosion = spread(self.erosion.get(warped));
+
+        let base = curve(&config::CONTINENT_HEIGHTS, continent);
+        // Mountains where the land is rugged (low erosion) and inland.
+        let mountainous = smoothstep(-0.2, 0.4, -erosion) * smoothstep(-0.3, 0.2, continent);
+        let mountains = if mountainous > 0.0 {
+            // Ridged noise runs about −0.9 to 0.7, the crests at the top:
+            // brought to 0..1 and squared, so the peaks are sharp and the
+            // valleys between them wide.
+            let ridge = ((self.mountains.get(warped) + 0.9) / 1.6).clamp(0.0, 1.0);
+            ridge * ridge * config::MOUNTAIN_HEIGHT * mountainous
+        } else {
+            0.0
+        };
+        let hills =
+            spread(self.hills.get(warped)) * config::HILL_HEIGHT * (1.0 - 0.6 * mountainous);
+        let detail = spread(self.detail.get(point)) * config::DETAIL_HEIGHT;
+        base + mountains + hills + detail
+    }
 }
 
-/// The fBm (fractal Brownian motion — several octaves of noise summed
-/// together) noise used for the heightmap. Built fresh on every call rather
-/// than cached anywhere: this is the only thing that makes generation
-/// deterministic from `pos` alone, with no hidden state to keep in sync.
-fn terrain_noise() -> Fbm<Perlin> {
-    let mut noise = Fbm::<Perlin>::new(config::TERRAIN_SEED);
-    noise.octaves = config::TERRAIN_OCTAVES;
-    noise.frequency = config::TERRAIN_FREQUENCY;
-    noise.persistence = config::TERRAIN_PERSISTENCE;
-    noise
-}
-
-/// The terrain surface's absolute world height at `(world_x, world_z)` —
-/// not a chunk-local value, since a column's surface doesn't belong to any
-/// one chunk in particular.
+/// Every chunk of the column at chunk `(column_x, column_z)`, bottom to
+/// top — one per layer from `-CHUNKS_BELOW_SEA_LEVEL` up.
 ///
-/// Sampled in world space, not chunk-local space, so the same world
-/// position always produces the same height no matter which chunk it's
-/// generated as part of — the reason neighbouring chunks' terrain lines up
-/// at the seam instead of each chunk looking like its own disconnected
-/// island.
-fn terrain_surface(noise: &Fbm<Perlin>, amplitude: f64, world_x: f64, world_z: f64) -> f64 {
-    noise.get([world_x, world_z]) * amplitude
+/// A pure function — no ECS, no I/O — so it is unit-testable directly and
+/// runs on a background thread (see `world::PendingColumns`).
+pub(super) fn generate_column(column_x: i32, column_z: i32) -> Vec<Chunk> {
+    let terrain = Terrain::new();
+    let heights = bordered_heightmap(&terrain, column_x, column_z);
+    chunks_from_columns(&columns(&heights, column_x, column_z))
+}
+
+/// The surface height of every `(x, z)` in a column and one block past it
+/// on every side, row by row (`x` fastest), as whole blocks: the first air
+/// block's height. The border is so every column has all four neighbours
+/// to measure its slope against.
+fn bordered_heightmap(terrain: &Terrain, column_x: i32, column_z: i32) -> Vec<i32> {
+    let size = config::CHUNK_SIZE as i32;
+    let (origin_x, origin_z) = (column_x * size, column_z * size);
+    (-1..=size)
+        .flat_map(|z| (-1..=size).map(move |x| (x, z)))
+        .map(|(x, z)| {
+            terrain
+                .height(f64::from(origin_x + x), f64::from(origin_z + z))
+                .floor() as i32
+        })
+        .collect()
+}
+
+/// What each `(x, z)` in the column is made of (row by row, `x` fastest),
+/// from a [`bordered_heightmap`]: its height, and its slope — how much the
+/// ground climbs per block across it, the steeper of the two axes. Measured
+/// across the column (neighbour to neighbour, halved), not to its single
+/// steepest neighbour: on a staircase of a slope that would flip from
+/// column to column, and the top would come out a checkerboard.
+fn columns(heights: &[i32], column_x: i32, column_z: i32) -> Vec<Column> {
+    let size = config::CHUNK_SIZE as i32;
+    let row = (size + 2) as usize;
+    let at = |x: i32, z: i32| heights[(z + 1) as usize * row + (x + 1) as usize];
+    (0..size)
+        .flat_map(|z| (0..size).map(move |x| (x, z)))
+        .map(|(x, z)| {
+            let height = at(x, z);
+            let across_x = (at(x + 1, z) - at(x - 1, z)).abs();
+            let across_z = (at(x, z + 1) - at(x, z - 1)).abs();
+            // Halved, rounding up: the climb per block.
+            let slope = (across_x.max(across_z) + 1) / 2;
+            let jitter = jitter(column_x * size + x, column_z * size + z);
+            column(height, slope, jitter)
+        })
+        .collect()
+}
+
+/// The height the curve `points` gives at `value`: straight lines between
+/// the points, which run from the lowest value to the highest, and flat
+/// past either end.
+fn curve(points: &[(f64, f64)], value: f64) -> f64 {
+    let Some(&(first_at, first)) = points.first() else {
+        return 0.0;
+    };
+    if value <= first_at {
+        return first;
+    }
+    for pair in points.windows(2) {
+        let ((from_at, from), (to_at, to)) = (pair[0], pair[1]);
+        if value <= to_at {
+            let t = (value - from_at) / (to_at - from_at);
+            return from + (to - from) * t;
+        }
+    }
+    points.last().map_or(0.0, |&(_, last)| last)
+}
+
+/// How far fBm noise usually strays from zero: nine samples in ten fall
+/// within about ±0.45, so the raw values only ever use the middle of any
+/// curve or threshold meant for −1..1.
+const NOISE_SPREAD: f64 = 0.5;
+
+/// fBm noise rescaled to use about −1..1, clamped there.
+fn spread(value: f64) -> f64 {
+    (value / NOISE_SPREAD).clamp(-1.0, 1.0)
+}
+
+/// `0` below `start`, `1` past `end`, and a smooth S-curve between.
+fn smoothstep(start: f64, end: f64, value: f64) -> f64 {
+    let t = ((value - start) / (end - start)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 #[cfg(test)]
 mod tests {
-    use bevy::prelude::UVec3;
-
     use super::*;
+    use crate::world::block::Block;
 
-    /// The height of the solid/air boundary in a column, recovered by
-    /// scanning up from the bottom — valid because generation always fills a
-    /// column solid from `0` to its height and air above, a heightmap by
-    /// construction.
-    fn scanned_height(chunk: &Chunk, x: u32, z: u32) -> u32 {
-        let size = config::CHUNK_SIZE;
-        (0..size)
-            .find(|&y| chunk.block(UVec3::new(x, y, z)) == Block::Air)
-            .unwrap_or(size)
-    }
+    const LAYERS: usize =
+        (config::CHUNKS_BELOW_SEA_LEVEL + config::CHUNKS_ABOVE_SEA_LEVEL) as usize;
 
     #[test]
     fn generation_is_deterministic() {
-        let pos = ChunkPos { x: 3, y: 0, z: -2 };
-        let a = generate(pos);
-        let b = generate(pos);
-        for x in [0, 10, 31] {
-            for z in [0, 10, 31] {
-                assert_eq!(
-                    scanned_height(&a, x, z),
-                    scanned_height(&b, x, z),
-                    "column ({x}, {z}) differed between two generations of the same chunk"
-                );
-            }
+        let terrain = Terrain::new();
+        let again = Terrain::new();
+        for (x, z) in [(0.0, 0.0), (123.0, -456.0), (-2000.0, 999.0)] {
+            assert_eq!(terrain.height(x, z), again.height(x, z));
         }
     }
 
     #[test]
-    fn terrain_height_varies_across_a_chunk() {
-        let chunk = generate(ChunkPos { x: 0, y: 0, z: 0 });
-        let heights: Vec<u32> = (0..config::CHUNK_SIZE)
-            .map(|x| scanned_height(&chunk, x, 0))
+    fn the_surface_varies_and_stays_inside_the_world() {
+        let terrain = Terrain::new();
+        let size = config::CHUNK_SIZE as f64;
+        let top = config::CHUNKS_ABOVE_SEA_LEVEL as f64 * size;
+        let bottom = -(config::CHUNKS_BELOW_SEA_LEVEL as f64) * size;
+        let heights: Vec<f64> = (-40..40)
+            .flat_map(|x| (-40..40).map(move |z| (x, z)))
+            .map(|(x, z)| terrain.height(f64::from(x) * 37.0, f64::from(z) * 37.0))
             .collect();
-        assert!(
-            heights.iter().any(|&h| h != heights[0]),
-            "every sampled column had the same height {} — terrain looks flat",
-            heights[0]
-        );
+        let lowest = heights.iter().copied().fold(f64::INFINITY, f64::min);
+        let highest = heights.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        assert!(highest - lowest > 40.0, "{lowest}..{highest}: too flat");
+        assert!(lowest > bottom && highest < top, "{lowest}..{highest}");
     }
 
     #[test]
-    fn every_column_height_stays_within_the_chunk() {
-        let chunk = generate(ChunkPos { x: 7, y: 0, z: -7 });
-        for x in 0..config::CHUNK_SIZE {
-            for z in 0..config::CHUNK_SIZE {
-                let height = scanned_height(&chunk, x, z);
-                assert!(
-                    height <= config::CHUNK_SIZE,
-                    "column ({x}, {z}) height {height} exceeds the chunk"
-                );
-            }
-        }
+    fn somewhere_there_are_mountains_and_somewhere_lowlands() {
+        let terrain = Terrain::new();
+        let heights: Vec<f64> = (-60..60)
+            .flat_map(|x| (-60..60).map(move |z| (x, z)))
+            .map(|(x, z)| terrain.height(f64::from(x) * 64.0, f64::from(z) * 64.0))
+            .collect();
+        assert!(heights.iter().any(|&height| height > 60.0));
+        assert!(heights.iter().any(|&height| height < -5.0));
     }
 
     #[test]
-    fn different_chunk_positions_generate_different_terrain() {
-        let here = generate(ChunkPos { x: 0, y: 0, z: 0 });
-        let elsewhere = generate(ChunkPos { x: 4, y: 0, z: -3 });
-        let differs = (0..config::CHUNK_SIZE)
-            .any(|x| scanned_height(&here, x, 0) != scanned_height(&elsewhere, x, 0));
-        assert!(
-            differs,
-            "two different chunk positions produced identical terrain"
-        );
+    fn a_column_has_one_chunk_per_layer_stone_below_and_air_above() {
+        let column = generate_column(3, -2);
+        assert_eq!(column.len(), LAYERS);
+        assert_eq!(column[0].uniform(), Some(Block::Stone));
+        assert_eq!(column[LAYERS - 1].uniform(), Some(Block::Air));
     }
 
     #[test]
-    fn a_chunk_entirely_above_the_terrain_band_is_all_air() {
-        // `TERRAIN_AMPLITUDE` is 10 blocks; chunk y = 5 spans absolute
-        // 160..192, far above it.
-        let chunk = generate(ChunkPos { x: 0, y: 5, z: 0 });
-        assert_eq!(scanned_height(&chunk, 0, 0), 0);
-        assert_eq!(scanned_height(&chunk, 16, 16), 0);
+    fn steep_ground_measures_its_slope_against_its_neighbours() {
+        let size = config::CHUNK_SIZE as usize;
+        let row = size + 2;
+        let mut heights = vec![10; row * row];
+        // Column (0, 0) sits beside a 6-block drop at (1, 0).
+        heights[row + 2] = 4;
+        let columns = columns(&heights, 0, 0);
+        assert_eq!(columns[0].top, Block::Stone);
+        assert_eq!(columns[2 + size].top, Block::Grass);
     }
 
     #[test]
-    fn a_chunk_entirely_below_the_terrain_band_is_all_solid() {
-        // Chunk y = -5 spans absolute -160..-128, far below the band.
-        let chunk = generate(ChunkPos { x: 0, y: -5, z: 0 });
-        assert_eq!(scanned_height(&chunk, 0, 0), config::CHUNK_SIZE);
-        assert_eq!(scanned_height(&chunk, 16, 16), config::CHUNK_SIZE);
-    }
-
-    #[test]
-    fn a_chunk_below_sea_level_still_has_both_ground_and_air() {
-        // Chunk y = -1 spans absolute -32..0, overlapping the bottom of the
-        // band — some columns should still be solid throughout (the
-        // guaranteed-solid portion), others should show a surface. Scanned
-        // across the whole face, not a single row: at this seed/frequency a
-        // single 32-block line can stay on one side of the noise's zero
-        // crossing even though the field as a whole varies (already proven
-        // by `terrain_height_varies_across_a_chunk`).
-        let chunk = generate(ChunkPos { x: 0, y: -1, z: 0 });
-        let mut has_ground = false;
-        let mut has_air = false;
-        for x in 0..config::CHUNK_SIZE {
-            for z in 0..config::CHUNK_SIZE {
-                let height = scanned_height(&chunk, x, z);
-                has_ground |= height > 0;
-                has_air |= height < config::CHUNK_SIZE;
-            }
-        }
-        assert!(has_ground, "chunk y = -1 has no ground at all");
-        assert!(has_air, "chunk y = -1 is entirely solid, with no surface");
+    fn the_curve_joins_its_points_with_straight_lines() {
+        let points = [(-1.0, -10.0), (0.0, 0.0), (1.0, 30.0)];
+        assert_eq!(curve(&points, -5.0), -10.0);
+        assert_eq!(curve(&points, -0.5), -5.0);
+        assert_eq!(curve(&points, 0.5), 15.0);
+        assert_eq!(curve(&points, 5.0), 30.0);
     }
 }

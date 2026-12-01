@@ -110,17 +110,34 @@ impl ChunkPos {
 
 /// One cube of blocks, [`config::CHUNK_SIZE`] to a side.
 ///
-/// Blocks are stored flat and indexed by [`Self::index`] rather than nested
-/// per-axis `Vec`s, so the whole chunk is one contiguous allocation. Within
-/// that flat layout, `x` varies fastest and `y` slowest ("YZX" — the layout
-/// Minecraft uses), so every block sharing a height sits in one contiguous
-/// run. That matters because terrain is naturally described by height (a
-/// heightmap says "solid up to here"), so this layout turns "fill everything
-/// below this height" into one contiguous slice fill (see
-/// [`Self::fill_below_height`]) instead of visiting every block one at a
-/// time in an order that scatters across memory.
+/// Most of a tall world is chunks of nothing but air (the sky) or nothing
+/// but solid (deep underground). Those are stored as that one block
+/// ([`Blocks::Uniform`]) — no allocation at all — and only a chunk with
+/// more than one kind of block in it holds a full array ([`Blocks::Dense`]).
+/// That's what lets the world be 32 chunks tall: only the band the surface
+/// passes through costs real memory.
+///
+/// A dense chunk's blocks are flat, indexed by [`Self::index`]: `x` varies
+/// fastest and `y` slowest ("YZX" — the layout Minecraft uses), so every
+/// block sharing a height sits in one contiguous run, and a whole chunk is
+/// one allocation.
 pub(crate) struct Chunk {
-    blocks: Vec<Block>,
+    blocks: Blocks,
+    /// Whether any block is a slab or stair: drawing those is a separate,
+    /// block-by-block pass (`render::partial_blocks`), skipped outright
+    /// when there are none — which is every chunk of generated terrain.
+    has_partial: bool,
+    /// Whether any block is water: only then does the chunk have a water
+    /// surface to draw (`render::water`).
+    has_water: bool,
+}
+
+/// How a [`Chunk`]'s blocks are held.
+enum Blocks {
+    /// Every block is this one.
+    Uniform(Block),
+    /// One block per position, indexed by [`Chunk::index`].
+    Dense(Box<[Block]>),
 }
 
 impl Chunk {
@@ -130,23 +147,81 @@ impl Chunk {
     /// [`Self::set_block`]: `render/`'s mesher tests build chunks by hand to
     /// check its face-culling directly, without going through generation.
     pub(crate) fn empty() -> Self {
-        let volume = (config::CHUNK_SIZE as usize).pow(3);
+        Self::filled(Block::Air)
+    }
+
+    /// A chunk that is `block` all the way through. Costs no allocation.
+    pub(crate) fn filled(block: Block) -> Self {
         Self {
-            blocks: vec![Block::default(); volume],
+            blocks: Blocks::Uniform(block),
+            has_partial: is_partial(block),
+            has_water: block == Block::Water,
+        }
+    }
+
+    /// A chunk from every block in [`Self::index`] order, stored uniform if
+    /// they all turn out to be the same.
+    pub(super) fn from_blocks(blocks: Vec<Block>) -> Self {
+        assert_eq!(
+            blocks.len(),
+            VOLUME,
+            "a chunk needs exactly {VOLUME} blocks"
+        );
+        let first = blocks[0];
+        if blocks.iter().all(|&block| block == first) {
+            return Self::filled(first);
+        }
+        Self {
+            has_partial: blocks.iter().any(|&block| is_partial(block)),
+            has_water: blocks.contains(&Block::Water),
+            blocks: Blocks::Dense(blocks.into_boxed_slice()),
         }
     }
 
     /// The block at a *local* position within this chunk (each axis in
     /// `0..CHUNK_SIZE`).
     pub(crate) fn block(&self, local: UVec3) -> Block {
-        self.blocks[Self::index(local)]
+        let index = Self::index(local);
+        match &self.blocks {
+            Blocks::Uniform(block) => *block,
+            Blocks::Dense(blocks) => blocks[index],
+        }
+    }
+
+    /// The one block this chunk is made of, if it's uniform.
+    pub(crate) fn uniform(&self) -> Option<Block> {
+        match self.blocks {
+            Blocks::Uniform(block) => Some(block),
+            Blocks::Dense(_) => None,
+        }
+    }
+
+    /// Whether any block in the chunk is a slab or stair.
+    pub(crate) fn has_partial_blocks(&self) -> bool {
+        self.has_partial
+    }
+
+    /// Whether any block in the chunk is water.
+    pub(crate) fn has_water(&self) -> bool {
+        self.has_water
     }
 
     /// Sets the block at a *local* position within this chunk (each axis in
-    /// `0..CHUNK_SIZE`).
+    /// `0..CHUNK_SIZE`). Setting a uniform chunk's block to anything else
+    /// gives it a full array first.
     pub(crate) fn set_block(&mut self, local: UVec3, block: Block) {
         let index = Self::index(local);
-        self.blocks[index] = block;
+        self.has_partial |= is_partial(block);
+        self.has_water |= block == Block::Water;
+        match &mut self.blocks {
+            Blocks::Uniform(current) if *current == block => {}
+            Blocks::Uniform(current) => {
+                let mut blocks = vec![*current; VOLUME].into_boxed_slice();
+                blocks[index] = block;
+                self.blocks = Blocks::Dense(blocks);
+            }
+            Blocks::Dense(blocks) => blocks[index] = block,
+        }
     }
 
     /// Sets every block with `y < height` (every `x` and `z`) to `block`, in
@@ -154,29 +229,43 @@ impl Chunk {
     ///
     /// Relies directly on [`Self::index`]'s layout: with `y` the slowest
     /// axis, every block below a given height occupies one contiguous run
-    /// at the front of [`Self::blocks`], so this is a single slice fill
-    /// rather than `height * CHUNK_SIZE * CHUNK_SIZE` individual
-    /// bounds-checked writes through [`Self::set_block`]. If that layout
-    /// ever changes, this method has to change with it — it is the one
-    /// place outside [`Self::index`] itself that assumes it.
+    /// at the front of the array, so this is a single slice fill. Filling
+    /// the whole height just makes the chunk uniform.
     pub(crate) fn fill_below_height(&mut self, height: u32, block: Block) {
         let size = config::CHUNK_SIZE;
         assert!(
             height <= size,
             "fill height {height} exceeds chunk size {size}"
         );
+        if height == size {
+            *self = Self::filled(block);
+            return;
+        }
+        if height == 0 {
+            return;
+        }
+        self.has_partial |= is_partial(block);
+        self.has_water |= block == Block::Water;
         let count = (height * size * size) as usize;
-        self.blocks[..count].fill(block);
+        match &mut self.blocks {
+            Blocks::Uniform(current) if *current == block => {}
+            Blocks::Uniform(current) => {
+                let mut blocks = vec![*current; VOLUME].into_boxed_slice();
+                blocks[..count].fill(block);
+                self.blocks = Blocks::Dense(blocks);
+            }
+            Blocks::Dense(blocks) => blocks[..count].fill(block),
+        }
     }
 
-    /// Flattens a local `(x, y, z)` into an index into [`Self::blocks`].
+    /// Flattens a local `(x, y, z)` into an index into the block array.
     ///
     /// `x` varies fastest, `z` next, `y` slowest — see the type-level doc
     /// comment for why. Panics if any axis is outside `0..CHUNK_SIZE`,
     /// deliberately: an out-of-range coordinate here is a bug in the caller
-    /// (generation or, later, meshing), not a valid "empty" query to answer
+    /// (generation or meshing), not a valid "empty" query to answer
     /// quietly.
-    fn index(local: UVec3) -> usize {
+    pub(super) fn index(local: UVec3) -> usize {
         let size = config::CHUNK_SIZE;
         assert!(
             local.x < size && local.y < size && local.z < size,
@@ -184,6 +273,15 @@ impl Chunk {
         );
         (local.x + local.z * size + local.y * size * size) as usize
     }
+}
+
+/// How many blocks a chunk holds.
+pub(super) const VOLUME: usize = (config::CHUNK_SIZE as usize).pow(3);
+
+/// Whether `block` is drawn by the partial-block pass rather than the
+/// greedy mesher: a shape that isn't a full cube (a slab or stair).
+fn is_partial(block: Block) -> bool {
+    !block.boxes().is_empty() && !block.is_full()
 }
 
 #[cfg(test)]
@@ -250,8 +348,8 @@ mod tests {
         let local = UVec3::new(1, 2, 3);
         assert_eq!(chunk.block(local), Block::Air);
 
-        chunk.set_block(local, Block::Solid);
-        assert_eq!(chunk.block(local), Block::Solid);
+        chunk.set_block(local, Block::Stone);
+        assert_eq!(chunk.block(local), Block::Stone);
     }
 
     #[test]
@@ -277,13 +375,13 @@ mod tests {
     fn fill_below_height_fills_exactly_that_many_layers() {
         let size = config::CHUNK_SIZE;
         let mut chunk = Chunk::empty();
-        chunk.fill_below_height(size / 2, Block::Solid);
+        chunk.fill_below_height(size / 2, Block::Stone);
 
         // Every block strictly below the height is solid...
-        assert_eq!(chunk.block(UVec3::new(0, 0, 0)), Block::Solid);
+        assert_eq!(chunk.block(UVec3::new(0, 0, 0)), Block::Stone);
         assert_eq!(
             chunk.block(UVec3::new(size - 1, size / 2 - 1, size - 1)),
-            Block::Solid
+            Block::Stone
         );
         // ...and everything at or above it is untouched.
         assert_eq!(chunk.block(UVec3::new(0, size / 2, 0)), Block::Air);
@@ -292,6 +390,37 @@ mod tests {
     #[test]
     #[should_panic(expected = "exceeds chunk size")]
     fn fill_below_height_rejects_a_height_past_the_chunk() {
-        Chunk::empty().fill_below_height(config::CHUNK_SIZE + 1, Block::Solid);
+        Chunk::empty().fill_below_height(config::CHUNK_SIZE + 1, Block::Stone);
+    }
+
+    #[test]
+    fn an_all_air_or_all_solid_chunk_is_stored_uniform() {
+        assert_eq!(Chunk::empty().uniform(), Some(Block::Air));
+        assert_eq!(
+            Chunk::from_blocks(vec![Block::Stone; VOLUME]).uniform(),
+            Some(Block::Stone)
+        );
+        let mut chunk = Chunk::empty();
+        chunk.fill_below_height(config::CHUNK_SIZE, Block::Stone);
+        assert_eq!(chunk.uniform(), Some(Block::Stone));
+    }
+
+    #[test]
+    fn a_mixed_chunk_is_dense_and_reads_back_every_block() {
+        let mut blocks = vec![Block::Air; VOLUME];
+        blocks[Chunk::index(UVec3::new(3, 4, 5))] = Block::Stone;
+        let chunk = Chunk::from_blocks(blocks);
+        assert_eq!(chunk.uniform(), None);
+        assert_eq!(chunk.block(UVec3::new(3, 4, 5)), Block::Stone);
+        assert_eq!(chunk.block(UVec3::new(4, 4, 5)), Block::Air);
+        assert!(!chunk.has_partial_blocks());
+    }
+
+    #[test]
+    fn a_slab_marks_the_chunk_as_having_partial_blocks() {
+        let mut chunk = Chunk::empty();
+        assert!(!chunk.has_partial_blocks());
+        chunk.set_block(UVec3::ZERO, Block::Slab);
+        assert!(chunk.has_partial_blocks());
     }
 }

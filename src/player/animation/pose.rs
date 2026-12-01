@@ -21,7 +21,10 @@ use std::f32::consts::TAU;
 
 use bevy::prelude::*;
 
-use super::locomotion::Locomotion;
+use super::flight::flight_pose;
+use super::idle::idle_pose;
+use super::locomotion::{Locomotion, smoothstep};
+use super::punch::punch_pose;
 use crate::config::player as config;
 use crate::player::facing::{look_reach, wrap_angle};
 use crate::player::rig::Bone;
@@ -48,6 +51,12 @@ const FALL_KNEE_DEGREES: f32 = 20.0;
 /// Falling, the elbows soften by this many degrees.
 const FALL_ELBOW_DEGREES: f32 = 25.0;
 
+/// Sneaking, the head tilts back up by this much of the back's hunch, and
+/// the arms come forward (degrees) with soft elbows (degrees).
+const SNEAK_HEAD_UP: f32 = 0.8;
+const SNEAK_ARMS_DEGREES: f32 = 15.0;
+const SNEAK_ELBOWS_DEGREES: f32 = 20.0;
+
 /// Climbing a step, the hip lifts by this much of the knee's lift.
 const CLIMB_HIP_LIFT: f32 = 0.5;
 
@@ -64,22 +73,34 @@ pub(super) struct Pose {
     /// How far the pelvis sits above its rest position, in blocks. Negative
     /// is a squat.
     pub(super) pelvis_lift: f32,
+    /// Any further move of the pelvis from its rest position, in blocks: the
+    /// flying lean, keeping the chest still as the body pivots about it.
+    pub(super) pelvis_shift: Vec3,
 }
 
 impl Pose {
-    fn rest() -> Self {
+    pub(super) fn rest() -> Self {
         Self {
             angles: [Vec3::ZERO; Bone::ALL.len()],
             pelvis_lift: 0.0,
+            pelvis_shift: Vec3::ZERO,
         }
     }
 
-    fn add(&mut self, bone: Bone, angles: Vec3) {
+    pub(super) fn add(&mut self, bone: Bone, angles: Vec3) {
         self.angles[bone.joint_index() as usize] += angles;
     }
 
-    fn pitch(&mut self, bone: Bone, angle: f32) {
+    pub(super) fn pitch(&mut self, bone: Bone, angle: f32) {
         self.add(bone, Vec3::X * angle);
+    }
+
+    /// Moves `bone` `weight` of the way from whatever the layers before set
+    /// to `angles` — for a layer that takes a limb over rather than adding
+    /// to it.
+    pub(super) fn blend(&mut self, bone: Bone, angles: Vec3, weight: f32) {
+        let index = bone.joint_index() as usize;
+        self.angles[index] = self.angles[index].lerp(angles, weight);
     }
 
     fn angles(&self, bone: Bone) -> Vec3 {
@@ -99,9 +120,14 @@ impl Pose {
 pub(super) fn body_pose(state: &Locomotion) -> Pose {
     let mut pose = Pose::rest();
     stride(&mut pose, state);
+    sneak(&mut pose, state);
+    leap(&mut pose, state);
     airborne(&mut pose, state);
     landing_squat(&mut pose, state);
     climb(&mut pose, state);
+    idle_pose(&mut pose, &state.idle);
+    flight_pose(&mut pose, &state.flight);
+    punch_pose(&mut pose, &state.punch);
     look(&mut pose, state);
     pose
 }
@@ -226,16 +252,104 @@ fn stride(pose: &mut Pose, state: &Locomotion) {
     pose.pelvis_lift += config::RUN_BOB * run * sin.abs() * weight;
 }
 
-/// Rising from a jump, the knees tuck and the arms lift; falling, the arms
-/// spread for balance and the legs reach a little ahead for the landing.
-/// Which, and how much, follows the vertical speed.
+/// Sneaking: crouched low, the hips dropped with the feet kept planted
+/// under them (the same bend as a landing squat), the back hunched, the head
+/// up, the arms a little forward.
+fn sneak(pose: &mut Pose, state: &Locomotion) {
+    let weight = state.sneak;
+    if weight == 0.0 {
+        return;
+    }
+    let drop = config::SNEAK_DROP * weight;
+    let bend = squat_hip_angle(drop);
+    pose.pelvis_lift -= drop;
+    for (hip, knee) in [(Bone::HipL, Bone::KneeL), (Bone::HipR, Bone::KneeR)] {
+        pose.pitch(hip, bend);
+        pose.pitch(knee, -2.0 * bend);
+    }
+    let lean = config::SNEAK_LEAN_DEGREES.to_radians() * weight;
+    pose.pitch(Bone::Spine, -lean);
+    pose.pitch(Bone::Head, lean * SNEAK_HEAD_UP);
+    for (shoulder, elbow) in [
+        (Bone::ShoulderL, Bone::ElbowL),
+        (Bone::ShoulderR, Bone::ElbowR),
+    ] {
+        pose.pitch(shoulder, SNEAK_ARMS_DEGREES.to_radians() * weight);
+        pose.pitch(elbow, SNEAK_ELBOWS_DEGREES.to_radians() * weight);
+    }
+}
+
+/// A running jump: the stride carried into the air instead of snapping
+/// straight. The leg swinging forward at take-off reaches out ahead, knee
+/// bent; the other trails behind, heel kicked up; the arms stay opposite, as
+/// in the stride, and a run keeps its lean. As big as the jump was fast, and
+/// fading with the air pose after landing, back into the stride.
+fn leap(pose: &mut Pose, state: &Locomotion) {
+    let Some(leap) = state.leap else {
+        return;
+    };
+    let weight = state.air * leap.strength;
+    if weight == 0.0 {
+        return;
+    }
+    let size = 0.6.lerp(1.0, leap.run) * weight;
+    let forward = leap.forward;
+    let (lead_hip, lead_knee, trail_hip, trail_knee, lead_arm, trail_arm) = if leap.lead_plus_x {
+        (
+            Bone::HipL,
+            Bone::KneeL,
+            Bone::HipR,
+            Bone::KneeR,
+            Bone::ShoulderR,
+            Bone::ShoulderL,
+        )
+    } else {
+        (
+            Bone::HipR,
+            Bone::KneeR,
+            Bone::HipL,
+            Bone::KneeL,
+            Bone::ShoulderL,
+            Bone::ShoulderR,
+        )
+    };
+    let hip = config::LEAP_HIP_DEGREES.to_radians() * size * forward;
+    let knee = config::LEAP_KNEE_DEGREES.to_radians() * size;
+    pose.pitch(lead_hip, hip);
+    pose.pitch(trail_hip, -hip * 0.75);
+    pose.pitch(lead_knee, -knee * 0.55);
+    pose.pitch(trail_knee, -knee);
+    // Each arm opposite its own leg: the one beside the leading leg swings
+    // back, the other forward.
+    let arm = config::RUN_ARM_SWING_DEGREES.to_radians() * 0.8 * size * forward;
+    pose.pitch(lead_arm, arm);
+    pose.pitch(trail_arm, -arm);
+    let elbows = 30f32
+        .lerp(config::RUN_ELBOW_BEND_DEGREES, leap.run)
+        .to_radians()
+        * weight;
+    pose.pitch(Bone::ElbowL, elbows);
+    pose.pitch(Bone::ElbowR, elbows);
+    let lean = config::RUN_LEAN_DEGREES.to_radians() * leap.run * forward.max(0.0) * weight;
+    pose.pitch(Bone::Spine, -lean);
+    pose.pitch(Bone::Head, lean);
+}
+
+/// Rising from a jump, the knees tuck and the arms lift; falling, the legs
+/// reach a little ahead for the landing, following the vertical speed. The
+/// arms spread for balance by how far the body has fallen, not how fast: a
+/// jump or a drop off one block barely spreads them, a long fall all the way
+/// (`FALL_SPREAD_START_HEIGHT` to `FALL_SPREAD_FULL_HEIGHT`).
 fn airborne(pose: &mut Pose, state: &Locomotion) {
     let weight = state.air;
     if weight == 0.0 {
         return;
     }
     let up = (state.vertical / config::JUMP_SPEED).clamp(-1.0, 1.0);
-    let rising = up.max(0.0) * weight;
+    // A leap has its own legs and arms; the standing jump's tuck gives way to
+    // it as much as the leap is showing.
+    let leaping = state.leap.map_or(0.0, |leap| leap.strength);
+    let rising = up.max(0.0) * weight * (1.0 - leaping);
     let falling = (-up).max(0.0) * weight;
 
     let tuck = config::JUMP_KNEE_TUCK_DEGREES.to_radians() * rising;
@@ -246,8 +360,13 @@ fn airborne(pose: &mut Pose, state: &Locomotion) {
         pose.pitch(hip, tuck * JUMP_HIP_LIFT + reach);
         pose.pitch(knee, -(tuck + soft));
     }
-    let spread = config::FALL_ARM_SPREAD_DEGREES.to_radians() * falling;
-    let elbows = raise * JUMP_ELBOW_BEND + FALL_ELBOW_DEGREES.to_radians() * falling;
+    let drop = smoothstep(
+        config::FALL_SPREAD_START_HEIGHT,
+        config::FALL_SPREAD_FULL_HEIGHT,
+        state.fallen,
+    ) * weight;
+    let spread = config::FALL_ARM_SPREAD_DEGREES.to_radians() * drop;
+    let elbows = raise * JUMP_ELBOW_BEND + FALL_ELBOW_DEGREES.to_radians() * drop;
     pose.add(Bone::ShoulderL, Vec3::new(raise, 0.0, spread));
     pose.add(Bone::ShoulderR, Vec3::new(raise, 0.0, -spread));
     pose.pitch(Bone::ElbowL, elbows);
@@ -387,10 +506,32 @@ mod tests {
         let falling = body_pose(&Locomotion {
             air: 1.0,
             vertical: -config::JUMP_SPEED,
+            fallen: config::FALL_SPREAD_FULL_HEIGHT,
             ..default()
         });
         assert!(falling.angles(Bone::ShoulderL).z > 0.0);
         assert!(falling.angles(Bone::ShoulderR).z < 0.0);
+    }
+
+    #[test]
+    fn the_arms_spread_by_how_far_the_fall_was_not_how_fast() {
+        let spread = |fallen: f32| {
+            body_pose(&Locomotion {
+                air: 1.0,
+                vertical: -config::JUMP_SPEED,
+                fallen,
+                ..default()
+            })
+            .angles(Bone::ShoulderL)
+            .z
+        };
+        // Coming down from a jump: a jump peaks about 1.24 blocks up.
+        assert_eq!(spread(1.24), 0.0);
+        // A long way down: all the way.
+        let full = config::FALL_ARM_SPREAD_DEGREES.to_radians();
+        assert!((spread(200.0) - full).abs() < 1e-5);
+        // In between, in between, and growing.
+        assert!(spread(4.0) > 0.0 && spread(4.0) < spread(8.0) && spread(8.0) < full);
     }
 
     #[test]
@@ -423,6 +564,46 @@ mod tests {
         assert!(pitch(&pose, Bone::KneeL) < 0.0);
         assert!(pitch(&pose, Bone::HipL) > 0.0);
         assert_eq!(pitch(&pose, Bone::KneeR), 0.0);
+    }
+
+    #[test]
+    fn a_running_jump_keeps_the_legs_apart_instead_of_snapping_together() {
+        use super::super::locomotion::Leap;
+        let leaping = body_pose(&Locomotion {
+            air: 1.0,
+            vertical: config::JUMP_SPEED,
+            leap: Some(Leap {
+                lead_plus_x: true,
+                strength: 1.0,
+                run: 1.0,
+                forward: 1.0,
+            }),
+            ..default()
+        });
+        // Leading leg forward, trailing leg back, both knees bent, the back
+        // one more.
+        assert!(pitch(&leaping, Bone::HipL) > 0.3);
+        assert!(pitch(&leaping, Bone::HipR) < -0.2);
+        assert!(pitch(&leaping, Bone::KneeR) < pitch(&leaping, Bone::KneeL));
+        // Arms opposite their legs.
+        assert!(pitch(&leaping, Bone::ShoulderR) > 0.0);
+        assert!(pitch(&leaping, Bone::ShoulderL) < 0.0);
+    }
+
+    #[test]
+    fn sneaking_crouches_with_the_feet_planted() {
+        let pose = body_pose(&Locomotion {
+            sneak: 1.0,
+            ..default()
+        });
+        let drop = -pose.pelvis_lift;
+        assert!((drop - config::SNEAK_DROP).abs() < 1e-5);
+        for (hip, knee) in [(Bone::HipL, Bone::KneeL), (Bone::HipR, Bone::KneeR)] {
+            let foot = foot(&pose, hip, knee);
+            assert!(foot.x.abs() < 1e-5 && foot.z.abs() < 1e-5, "{foot}");
+            assert!((foot.y + (LEG_LENGTH - drop)).abs() < 1e-5, "{foot}");
+        }
+        assert!(pitch(&pose, Bone::Spine) < 0.0);
     }
 
     #[test]
