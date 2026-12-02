@@ -245,12 +245,10 @@ fn forget_chunk_triangles(mut commands: Commands, counted: Query<Entity, With<Ch
 /// The render layer gizmos draw on. Anything but `0`, which every camera and
 /// mesh is on by default.
 ///
-/// Gizmos render to *every* camera whose layers intersect theirs, and the UI
-/// camera (`camera::camera_ui`) is a `Camera2d` — orthographic, parked at
-/// the origin, never moving. Left on layer `0` with everything else, it drew
-/// its own flat copy of every gizmo on top of the world: the chunk cube seen
-/// face-on as a small square, the sea-level lines as a red segment, both
-/// pinned to the middle of the screen however the world camera moved.
+/// IMP: gizmos render to *every* camera whose layers intersect theirs, and
+/// the debug stats window's camera (`ui::debug_window`) is a `Camera2d`
+/// parked at the origin. On layer `0` it would draw its own flat copy of
+/// every gizmo, pinned in place however the world camera moved.
 const GIZMO_LAYER: usize = 1;
 
 fn move_gizmos_to_their_own_layer(mut store: ResMut<GizmoConfigStore>) {
@@ -259,10 +257,10 @@ fn move_gizmos_to_their_own_layer(mut store: ResMut<GizmoConfigStore>) {
 }
 
 /// Adds [`GIZMO_LAYER`] to the world camera, on top of the default layer `0`
-/// it renders chunk meshes from. The UI camera is left alone, on `0` only.
+/// it renders chunk meshes from. The debug window's camera stays on `0` only.
 ///
-/// `Added` rather than an `OnEnter(InGame)` system: the camera is spawned in
-/// `camera::camera_world`'s own `OnEnter` system, and systems in the same
+/// `Added` rather than a `Startup` system: the camera is spawned in
+/// `camera::camera_world`'s own `Startup` system, and systems in the same
 /// schedule from different plugins have no guaranteed order.
 fn let_world_camera_see_gizmos(mut commands: Commands, cameras: Query<Entity, Added<WorldCamera>>) {
     for camera in &cameras {

@@ -106,6 +106,14 @@ impl Default for Locomotion {
 }
 
 impl Locomotion {
+    /// Standing on the ground, at rest: how a figure that never moves starts.
+    pub(crate) fn standing() -> Self {
+        Self {
+            grounded: true,
+            ..Self::default()
+        }
+    }
+
     /// Whether every part of the pose has settled to rest, so the joints
     /// need nothing written.
     pub(super) fn is_at_rest(&self) -> bool {

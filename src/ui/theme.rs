@@ -21,11 +21,7 @@ pub(crate) const TEXT_SHADOW: Color = Color::srgba(0.0, 0.0, 0.0, 0.6);
 /// the menu's main action looks like part of the world it leads into.
 pub(crate) const ACCENT: Color = Color::srgb(0.25, 0.65, 0.25);
 
-/// Top of the menu backdrop's fallback gradient — what shows before the menu
-/// art has loaded: a deep dusk blue.
-pub(crate) const BACKDROP_TOP: Color = Color::srgb(0.10, 0.16, 0.30);
-
-/// Bottom of the fallback gradient: near-black.
+/// A near-black backdrop: behind the debug stats window.
 pub(crate) const BACKDROP_BOTTOM: Color = Color::srgb(0.03, 0.04, 0.08);
 
 /// Background of a panel that groups content on a screen (the settings card).

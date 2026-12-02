@@ -12,10 +12,6 @@ use bevy::prelude::*;
 
 use crate::config::sky as config;
 
-/// Marks the sunlight, so it can be removed with the world.
-#[derive(Component)]
-pub(super) struct Sunlight;
-
 /// How bright each face of the cube is, by its local normal, as a fraction
 /// of [`config::SUN_COLOR`]: the face toward the viewer brightest, the
 /// others stepped down like the sides of a block.
@@ -113,14 +109,7 @@ pub(super) fn spawn_sunlight(mut commands: Commands) {
         // A directional light shines along its forward; its position
         // doesn't matter.
         Transform::default().looking_to(-sun_direction(), Vec3::Y),
-        Sunlight,
     ));
-}
-
-pub(super) fn despawn_sunlight(mut commands: Commands, lights: Query<Entity, With<Sunlight>>) {
-    for entity in &lights {
-        commands.entity(entity).despawn();
-    }
 }
 
 #[cfg(test)]

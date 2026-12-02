@@ -74,7 +74,7 @@ wins, so every entity is counted exactly once):
 | `Player` | The player. |
 | `Windows` | The game window, plus the debug window while it is open. |
 | `Monitors` | One per screen attached to the machine. Bevy's. |
-| `Cameras` | The UI camera, the world camera while in a world, and the debug window's camera. |
+| `Cameras` | The game's one camera, and the debug window's camera. |
 | `Sun lights` / `Point lights` / `Spot lights` | Lights. The world has one sun light. |
 | `UI text` / `UI nodes` | Interface elements: menu and pause screens, and the debug window's one text block. |
 | `Model meshes` | The drawable pieces of loaded models (the player model has six). |

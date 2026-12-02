@@ -22,3 +22,12 @@ pub const THIRD_PERSON_DISTANCE: f32 = 4.0;
 /// in blocks. Roughly eye level on the 2-block-tall player model, so the view
 /// centres on the head rather than the feet.
 pub const THIRD_PERSON_PIVOT_HEIGHT: f32 = 1.6;
+
+/// Where the menu's camera stands, relative to the figure's feet in the menu
+/// scene, in blocks: in front of it (it faces `+z`) and a little above.
+pub const MENU_CAMERA_OFFSET: [f32; 3] = [0.0, 1.4, 4.5];
+
+/// Where the menu's camera looks, relative to the figure's feet, in blocks.
+/// Left of the figure, so it stands in the right of the frame and the
+/// buttons have the left.
+pub const MENU_LOOK_OFFSET: [f32; 3] = [-1.3, 1.0, 0.0];

@@ -47,7 +47,7 @@ use pose::{body_pose, look_target};
 use super::facing::BodyFacing;
 use super::physics::{Crouch, Motion, StepSmoothing};
 use super::rig::{Bone, Joint};
-use super::{AttackIntent, Flying, LookAngles, MovementIntent, Player};
+use super::{AttackIntent, Figure, Flying, LookAngles, MovementIntent, Player};
 use crate::world::LoadedChunks;
 
 /// How far down to look for the ground while flying, in blocks: past the
@@ -56,6 +56,7 @@ const GROUND_SEARCH_DEPTH: f32 = 12.0;
 
 /// Everything about the player the animation reads.
 type PlayerMotion = (
+    Entity,
     &'static Transform,
     &'static Motion,
     &'static Flying,
@@ -75,23 +76,23 @@ pub(super) fn animate_body(
     mut player: Query<PlayerMotion, With<Player>>,
     mut joints: Query<(&Joint, &mut Transform), Without<Player>>,
 ) {
-    let Ok((transform, motion, flying, facing, look, intent, smoothing, crouch, attack, mut state)) =
-        player.single_mut()
+    let Ok((
+        body,
+        transform,
+        motion,
+        flying,
+        facing,
+        look,
+        intent,
+        smoothing,
+        crouch,
+        attack,
+        mut state,
+    )) = player.single_mut()
     else {
         return;
     };
-    // The idle layer's random choices get a seed once, from the clock, so
-    // each run picks its own sequence.
-    if state.idle.needs_seed() {
-        state.idle = state.idle.seeded(time.elapsed().subsec_nanos());
-    }
-    if state.flight.needs_seed() {
-        // A different seed from the idle layer's, so the two don't mirror
-        // each other's choices.
-        state.flight = state
-            .flight
-            .seeded(time.elapsed().subsec_nanos().rotate_left(16) ^ 0x9e37_79b9);
-    }
+    seed(&mut state, &time);
     let position = transform.translation;
     let moved = state
         .last_position
@@ -160,8 +161,69 @@ pub(super) fn animate_body(
         ..next
     };
 
-    let pose = body_pose(&state);
-    for (joint, mut joint_transform) in &mut joints {
+    write_pose(body, &state, &mut joints);
+}
+
+/// Idles every [`Figure`]: breathing, and the occasional idle action. A
+/// figure never moves, so every frame is the same still frame.
+pub(super) fn animate_figures(
+    time: Res<Time>,
+    mut figures: Query<(Entity, &Transform, &mut Locomotion), With<Figure>>,
+    mut joints: Query<(&Joint, &mut Transform), Without<Figure>>,
+) {
+    for (body, transform, mut state) in &mut figures {
+        seed(&mut state, &time);
+        let next = step(
+            *state,
+            Frame {
+                travel: Vec3::ZERO,
+                facing: transform.rotation,
+                grounded: true,
+                flying: false,
+                vertical: 0.0,
+                turn: 0.0,
+                look: Vec3::ZERO,
+                step: 0.0,
+                climb: 0.0,
+                sneak: 0.0,
+                punch_pressed: false,
+                punch_held: false,
+                ground_below: None,
+                against_wall: false,
+                dt: time.delta_secs(),
+            },
+        );
+        *state = next;
+        write_pose(body, &state, &mut joints);
+    }
+}
+
+/// Seeds the random layers once, from the clock, so each run picks its own
+/// sequence of idle actions and flight quirks.
+fn seed(state: &mut Locomotion, time: &Time) {
+    if state.idle.needs_seed() {
+        state.idle = state.idle.seeded(time.elapsed().subsec_nanos());
+    }
+    if state.flight.needs_seed() {
+        // A different seed from the idle layer's, so the two don't mirror
+        // each other's choices.
+        state.flight = state
+            .flight
+            .seeded(time.elapsed().subsec_nanos().rotate_left(16) ^ 0x9e37_79b9);
+    }
+}
+
+/// Sets `body`'s joints to its pose for `state`.
+fn write_pose<F: bevy::ecs::query::QueryFilter>(
+    body: Entity,
+    state: &Locomotion,
+    joints: &mut Query<(&Joint, &mut Transform), F>,
+) {
+    let pose = body_pose(state);
+    for (joint, mut joint_transform) in joints {
+        if joint.body != body {
+            continue;
+        }
         joint_transform.rotation = pose.rotation(joint.bone);
         if joint.bone == Bone::Pelvis {
             joint_transform.translation =

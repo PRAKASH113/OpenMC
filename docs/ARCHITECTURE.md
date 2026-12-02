@@ -50,10 +50,9 @@ src/
 │   │   ├── random.rs        #     A small seeded generator for animation choices, tests
 │   │   └── pose.rs          #     Turning that into joint angles, tests
 │   └── debug.rs             #   F5 noclip toggle (debug builds only)
-├── camera/                  # The camera entities, and the third-person follow
-│   ├── mod.rs               #   CameraPlugin: registers every camera
-│   ├── camera_ui.rs         #   Draws the interface
-│   ├── camera_world.rs      #   Renders the world
+├── camera/                  # The one camera, and the third-person follow
+│   ├── mod.rs               #   CameraPlugin
+│   ├── camera_world.rs      #   The camera: the world, with the interface on top
 │   └── follow.rs            #   Keeps the world camera behind the player, tests
 ├── input/                   # Player controls: what input does to the player
 │   ├── mod.rs               #   GameInputPlugin: all gated on Playing
@@ -205,18 +204,17 @@ comes from `ui/` (see Interface).
 
 - **`loading/`** renders a placeholder: a full-screen opaque colour with the
   state's name.
-- **`menu/`** owns a backdrop shared by every menu screen (`backdrop.rs`). It
-  shows the menu art (`assets/textures/ui/menu_background.png`), stretched to
-  fill the window and shown as-is with no tint, plus the version line from
-  `Cargo.toml` in the corner. It's spawned once for the whole of
-  `GameState::Menu` with `GlobalZIndex(-1)`, so it stays behind whichever
-  screen is in front however the two happen to be spawned. The art is loaded
-  once at `Startup` and held in a `MenuArt` resource. A handle nobody holds
-  gets freed, so loading it per visit would decode the whole image again on
-  every return to the menu, popping in late each time. A dusk gradient under
-  the image covers the moment before it has loaded.
-  - **`main/`** is the game's name (`config::window::TITLE`, so the menu and
-    the window can't disagree), a tagline, and three buttons: Play (the
+- **`menu/`** owns a backdrop shared by every menu screen (`backdrop.rs`): a
+  small 3D scene, spawned once for the whole of `GameState::Menu`. One chunk
+  of grass, dirt and stone floats in the sky (`render::Scenery::lone_chunk`),
+  with a `player::Figure` idling in the middle of it, turned to face the
+  camera; `frame_camera` points the camera at it from
+  `config::camera::MENU_CAMERA_OFFSET`, looking at `MENU_LOOK_OFFSET` so the
+  figure stands right of centre. The version line from `Cargo.toml` sits in
+  the corner.
+  - **`main/`** is a column down the left — the game's name
+    (`config::window::TITLE`, so the menu and the window can't disagree), a
+    tagline, and three buttons — leaving the right for the figure: Play (the
     generated world), Test World (the playground), and Settings. The two
     world buttons set `world::ActiveWorld` before entering the game.
   - **`settings/`** is a panel saying there's nothing to change yet, since
@@ -263,33 +261,16 @@ share.
 
 ## Cameras
 
-`camera/mod.rs` registers one plugin per camera kind:
+There is **one camera** (`camera_world`): a `Camera3d` spawned at
+`Startup` and never removed, with `Sample4` MSAA and Bevy's
+`IsDefaultUiCamera`, so the interface draws through it, on top of the 3D
+view, in the same pass. There's no second camera to clear and blend onto
+the window every frame, and every screen can have the 3D scene behind it:
+the menu points it at its scene (`states::menu`), and in a world `follow`
+keeps it behind the player. The debug stats window has a camera of its own,
+on its own window; the marker is what keeps the interface off it.
 
-- `camera_ui` draws the interface. Spawned at startup, lives for the whole
-  run, `order: 1`, no MSAA. It clears its *own* texture to transparent and
-  is composited over the world (see below). It is built
-  from Bevy's `Camera2d` component, but it is a UI camera rather than a 2D
-  game camera — nothing draws sprites through it.
-- `camera_world` renders the world. Spawned on entering `InGame` and
-  despawned on leaving, so nothing 3D renders while in a menu. `order: 0`,
-  `Sample4` MSAA, and it does the clearing.
-
-Both are named for *what they show*, not how they render — `camera_ui` and
-`camera_world` rather than 2D and 3D.
-
-**Why UI renders through `camera_ui` and not `camera_world`, once both exist
-at once.** Neither camera carries Bevy's `IsDefaultUiCamera` marker. With
-that marker absent, `bevy_ui`'s `DefaultUiCamera::get` (verified against
-source, not assumed) falls back to the camera with the highest `order`
-targeting the primary window — which is `camera_ui` at `order: 1`, above
-`camera_world`'s `0`. So the draw-order convention already documented above
-is doing double duty: it also decides where UI renders. `InGame`/`Paused` is
-the first state where both cameras are alive together, so this path was
-unexercised before then; if a third camera is ever added, whichever has the
-highest order becomes the UI target unless one is marked
-`IsDefaultUiCamera` explicitly.
-
-`camera/` owns the camera entities, plus one runtime behaviour in its own
+`camera/` owns the camera entity, plus one runtime behaviour in its own
 file: **`follow.rs`, the third-person view.** Each frame the world camera
 is placed `config::camera::THIRD_PERSON_DISTANCE` back from a pivot at
 `THIRD_PERSON_PIVOT_HEIGHT` above the player's feet, along the player's
@@ -383,7 +364,8 @@ knees off `Pelvis`. Every bone rests at no rotation. The file carries no
 skin weights; Blockbench's weight painting was skipped because the weights
 follow a rule. When the model loads, an observer on Bevy's
 `WorldInstanceReady` finds the bones inside the `armature` node, tags each
-with a `Joint`, and gives every mesh weights by height: a vertex between
+with a `Joint` naming the body it belongs to (so animating one body never
+moves another's bones), and gives every mesh weights by height: a vertex between
 two rings belongs wholly to that segment's bone, a vertex on a ring is
 split 50/50 between the bones above and below, and a limb's top ring is
 shared with the body bone it hangs from. `MESH_RIGS` writes that rule out
@@ -394,12 +376,16 @@ each bind pose maps the mesh into its joint's rest space; both come from
 composing local transforms by hand, since the model was spawned that same
 frame and `GlobalTransform` hasn't caught up. The skinned meshes carry
 `NoFrustumCulling`: their rest-pose bounds stop fitting once the limbs move,
-and there's one player.
+and there's only ever one body in view. The same observer rigs a menu
+`Figure` (below).
 
 **`animation/`: the body, animated procedurally.** There is no animation
 file. Each playing frame, after physics, `animate_body` measures how the
 body actually moved and steps a `Locomotion` on the player
-(`locomotion.rs`), which `pose.rs` turns into joint angles. Three layers add
+(`locomotion.rs`), which `pose.rs` turns into joint angles. A `Figure` —
+the player model standing in the menu's scene, with no controls or physics
+— is stepped by `animate_figures` with the same still frame every frame, so
+it only breathes and does the occasional idle action. Three layers add
 together, each scaled by its own weight, so they blend without special
 cases:
 
@@ -945,7 +931,8 @@ read, and no real build should ever start frozen.
 ## Sky
 
 `sky/` owns everything above the world: the sky's colour, the sun, and the
-sunlight the terrain is lit by. Its own domain because it's where the
+sunlight the terrain is lit by. All of it is spawned at `Startup` and never
+removed: the menu's scene is lit by the same sun. Its own domain because it's where the
 day/night cycle, seasons, and sky events (meteor showers, auroras) are going
 to go.
 
@@ -994,6 +981,11 @@ or despawning the entity that renders it as chunks load and unload. It
 depends on `world/` — reading `LoadedChunks` and reacting to
 `ChunkLoaded`/`ChunkUnloaded` — and `world/` has no idea `render/` exists,
 the same direction as `input/` depending on `camera/`.
+
+**Scenery.** `Scenery::lone_chunk` draws a chunk that isn't part of the
+loaded world, open to air on every side — the menu's island. It shares the
+terrain mesher and material, and spawns nothing itself: the caller owns the
+entity.
 
 **`mesh.rs`** builds a `Mesh` from a chunk, using the
 [`binary_greedy_meshing`](https://github.com/Inspirateur/binary-greedy-meshing)

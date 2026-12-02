@@ -32,6 +32,12 @@ use crate::world::{ActiveWorld, surface_height};
 #[derive(Component)]
 pub(crate) struct Player;
 
+/// A stand-in for the player that only idles: the same model, rigged and
+/// animated, with no controls, physics or camera. The menu stands one in its
+/// scene; see [`figure`].
+#[derive(Component)]
+pub(crate) struct Figure;
+
 /// Which way the player is looking, as accumulated angles in radians.
 ///
 /// Stored rather than read back from a transform: recovering Euler angles
@@ -132,6 +138,10 @@ impl Plugin for PlayerPlugin {
             .add_observer(rig::rig_player_model)
             .add_systems(
                 Update,
+                animation::animate_figures.run_if(any_with_component::<Figure>),
+            )
+            .add_systems(
+                Update,
                 (
                     physics::apply_physics.in_set(PlayerPhysics),
                     // After physics, so the body turns toward where it
@@ -181,6 +191,16 @@ fn spawn_player(
         Transform::from_translation(spawn).with_rotation(Quat::from_rotation_y(yaw)),
         WorldAssetRoot(asset_server.load(GltfAssetLabel::Scene(0).from_asset(MODEL_PATH))),
     ));
+}
+
+/// A [`Figure`] standing at `place`. The model faces `place`'s forward (−z).
+pub(crate) fn figure(asset_server: &AssetServer, place: Transform) -> impl Bundle + use<> {
+    (
+        Figure,
+        animation::Locomotion::standing(),
+        place,
+        WorldAssetRoot(asset_server.load(GltfAssetLabel::Scene(0).from_asset(MODEL_PATH))),
+    )
 }
 
 fn despawn_player(mut commands: Commands, players: Query<Entity, With<Player>>) {

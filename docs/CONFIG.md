@@ -197,6 +197,8 @@ A unit test (`no_key_is_bound_to_two_actions`) fails if any two of the above sha
 | `FOV_DEGREES` | `60.0` | Vertical field of view. Bevy's default is 45°; a common "FPS" feel is 90-110°. |
 | `THIRD_PERSON_DISTANCE` | `4.0` (blocks) | How far the camera sits back from its pivot. Minecraft's own third-person view uses 4. |
 | `THIRD_PERSON_PIVOT_HEIGHT` | `1.6` (blocks) | Height above the player's feet the camera orbits and looks at — roughly eye level on the 2-block model. |
+| `MENU_CAMERA_OFFSET` | `[0.0, 1.4, 4.5]` (blocks) | Where the menu's camera stands, from the menu figure's feet: in front of it, a little above. |
+| `MENU_LOOK_OFFSET` | `[-1.3, 1.0, 0.0]` (blocks) | Where the menu's camera looks, from the figure's feet: to its left, so it stands right of centre and the buttons have the left. |
 
 ### `player.rs`
 

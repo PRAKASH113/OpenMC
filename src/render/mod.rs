@@ -195,6 +195,32 @@ impl ChunkDrawing<'_, '_> {
     }
 }
 
+/// Draws chunks that aren't part of the loaded world: scenery, like the
+/// menu's.
+#[derive(SystemParam)]
+pub(crate) struct Scenery<'w> {
+    meshes: ResMut<'w, Assets<Mesh>>,
+    terrain_material: Res<'w, ChunkMaterial>,
+}
+
+impl Scenery<'_> {
+    /// The terrain of `chunk` standing alone, open to air on every side, at
+    /// `place`. `None` if it has nothing to draw.
+    pub(crate) fn lone_chunk(&mut self, chunk: Chunk, place: Transform) -> Option<impl Bundle> {
+        let pos = ChunkPos { x: 0, y: 0, z: 0 };
+        let mut surroundings = LoadedChunks::default();
+        for neighbor in pos.face_neighbors() {
+            surroundings.insert(neighbor, Chunk::empty());
+        }
+        let mesh = chunk_mesh(pos, &chunk, &surroundings)?;
+        Some((
+            Mesh3d(self.meshes.add(mesh)),
+            MeshMaterial3d(self.terrain_material.0.clone()),
+            place,
+        ))
+    }
+}
+
 /// Despawns the mesh entities for every chunk that just unloaded.
 fn despawn_chunk_meshes(
     mut commands: Commands,

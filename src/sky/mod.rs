@@ -27,34 +27,28 @@ use bevy::prelude::*;
 use bevy::transform::TransformSystems;
 
 use crate::camera::{PlaceWorldCamera, WorldCamera};
-use crate::states::GameState;
 
 /// The entity the sky's parts hang from. Kept on the camera's position, not
 /// its rotation, so the sky's "up" stays up.
 #[derive(Component)]
 struct SkyRoot;
 
-/// Spawns the sky with each world, keeps it around the camera, and removes
-/// it afterwards.
+/// Spawns the sky at startup and keeps it around the camera. It's there
+/// behind the menu's scene as well as in a world.
 pub struct SkyPlugin;
 
 impl Plugin for SkyPlugin {
     fn build(&self, app: &mut App) {
         app.insert_resource(sun::skylight())
             .add_observer(fog::add_fog)
-            .add_systems(OnEnter(GameState::InGame), (spawn_sky, sun::spawn_sunlight))
-            .add_systems(
-                OnExit(GameState::InGame),
-                (despawn_sky, sun::despawn_sunlight),
-            )
+            .add_systems(Startup, (spawn_sky, sun::spawn_sunlight))
             // After the camera is placed for this frame and before transforms
             // propagate, so the sky is centred on where the camera is now.
             .add_systems(
                 PostUpdate,
                 center_sky_on_camera
                     .after(PlaceWorldCamera)
-                    .before(TransformSystems::Propagate)
-                    .run_if(in_state(GameState::InGame)),
+                    .before(TransformSystems::Propagate),
             );
     }
 }
@@ -83,12 +77,6 @@ fn spawn_sky(
             sun::bundle(meshes.add(sun::mesh()), material),
         ],
     ));
-}
-
-fn despawn_sky(mut commands: Commands, skies: Query<Entity, With<SkyRoot>>) {
-    for entity in &skies {
-        commands.entity(entity).despawn();
-    }
 }
 
 /// Moves the sky to the camera. Skipped on any frame the camera didn't move.

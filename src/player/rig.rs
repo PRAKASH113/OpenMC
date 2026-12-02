@@ -26,7 +26,7 @@ use bevy::mesh::skinning::{SkinnedMesh, SkinnedMeshInverseBindposes};
 use bevy::prelude::*;
 use bevy::world_serialization::WorldInstanceReady;
 
-use super::Player;
+use super::{Figure, Player};
 
 /// Model pixels per block: Blockbench's units, used by [`MESH_RIGS`].
 const PIXELS_PER_BLOCK: f32 = 16.0;
@@ -108,6 +108,9 @@ impl Bone {
 #[derive(Component, Clone, Copy, Debug)]
 pub(crate) struct Joint {
     pub(crate) bone: Bone,
+    /// The body this bone belongs to, so animating one body never moves
+    /// another's bones.
+    pub(crate) body: Entity,
     /// Where the bone sits relative to its parent at rest, as exported.
     /// Animation offsets from this; every bone rests at no rotation.
     pub(crate) rest: Vec3,
@@ -251,21 +254,24 @@ fn vertex_weights(rig: &MeshRig, y: f32) -> [(Bone, f32); 2] {
     [(rig.lowest, 1.0), (rig.lowest, 0.0)]
 }
 
+/// The entities the player model is spawned on: the player and menu figures.
+type Body = Or<(With<Player>, With<Figure>)>;
+
 /// Binds the player model's meshes to its skeleton once the model is in the
 /// world: tags every bone with [`Joint`], gives every mesh skin weights and
 /// bind poses, and swaps in the skinned copy. An observer, so it runs once
-/// per load.
+/// per load, for the player and for a menu [`Figure`] alike.
 pub(super) fn rig_player_model(
     ready: On<WorldInstanceReady>,
     mut commands: Commands,
-    players: Query<(), With<Player>>,
+    bodies: Query<(), Body>,
     tree: ModelTree,
     mesh_handles: Query<&Mesh3d>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut bindposes: ResMut<Assets<SkinnedMeshInverseBindposes>>,
 ) {
     let root = ready.entity;
-    if !players.contains(root) {
+    if !bodies.contains(root) {
         return;
     }
     let Some(joints) = tree.find_joints(root) else {
@@ -274,7 +280,11 @@ pub(super) fn rig_player_model(
     };
     for (&bone, &entity) in Bone::ALL.iter().zip(&joints) {
         let rest = tree.rest_translation(entity);
-        commands.entity(entity).insert(Joint { bone, rest });
+        commands.entity(entity).insert(Joint {
+            bone,
+            body: root,
+            rest,
+        });
     }
     let joint_from_model: Vec<Mat4> = joints
         .iter()
@@ -309,7 +319,7 @@ pub(super) fn rig_player_model(
                 joints: joints.clone(),
             },
             // The rest-pose bounds Bevy would cull by stop fitting once the
-            // limbs swing, and there's only ever one player in view.
+            // limbs swing, and there's only ever one body in view.
             NoFrustumCulling,
         ));
         rigged += 1;

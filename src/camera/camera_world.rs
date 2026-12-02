@@ -1,14 +1,7 @@
-//! The world camera: the 3D view the player sees through.
+//! The game's camera: the 3D view, with the interface drawn on top of it.
 //!
-//! Unlike the UI camera this one is tied to a loaded world: it is spawned on
-//! entering [`GameState::InGame`] and despawned on leaving, so no 3D view is
-//! rendered while the player is in a menu.
-//!
-//! This module owns the camera *entity* — what it is and how it starts. Where
-//! it sits each frame is [`super::follow`]'s job: a third-person view behind
-//! the player. What the player's input does (looking, moving, capturing the
-//! mouse) lives in [`crate::input`], which acts on the player, not on this
-//! camera.
+//! Spawned once at startup and never removed. The menu places it to frame
+//! its scene; in a world, `follow` keeps it behind the player.
 
 use bevy::prelude::*;
 use bevy::render::view::Msaa;
@@ -16,32 +9,22 @@ use bevy::transform::TransformSystems;
 
 use super::PlaceWorldCamera;
 use super::follow::follow_player;
-// Aliased: inside `crate::camera`, a bare `camera::` would read as this
-// module rather than `crate::config::camera`.
 use crate::config::camera as config;
 use crate::states::GameState;
 
-/// Marks the camera that renders the world.
+/// Marks the camera.
 #[derive(Component)]
 pub struct WorldCamera;
 
-/// Draw order for the world camera.
-///
-/// Lower than the UI camera's, so the interface renders on top of the world.
-const ORDER: isize = 0;
-
-/// Spawns the world camera with each world, keeps it behind the player, and
-/// removes it afterwards.
+/// Spawns the camera at startup and keeps it behind the player in a world.
 pub struct WorldCameraPlugin;
 
 impl Plugin for WorldCameraPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(OnEnter(GameState::InGame), spawn_world_camera)
-            .add_systems(OnExit(GameState::InGame), despawn_world_camera)
-            // `PostUpdate`, before transforms propagate: the player has
-            // already moved and turned this frame (in `Update`), so the
-            // camera lands on where the player *is*, not where it was a
-            // frame ago. A frame of lag here reads as jitter.
+        app.add_systems(Startup, spawn_world_camera)
+            // IMP: `PostUpdate`, before transforms propagate, so the camera
+            // lands where the player is this frame. A frame late reads as
+            // jitter.
             .add_systems(
                 PostUpdate,
                 follow_player
@@ -55,29 +38,19 @@ impl Plugin for WorldCameraPlugin {
 fn spawn_world_camera(mut commands: Commands) {
     commands.spawn((
         Camera3d::default(),
-        Camera {
-            order: ORDER,
-            ..default()
-        },
-        // `Camera3d` requires a `Projection` and defaults to one if none is
-        // given, but that default's FOV would then only exist in Bevy's
-        // source — spawning it explicitly from `config::camera` is what
-        // makes FOV a value this project actually owns and can tune.
+        // IMP: spawned explicitly so FOV comes from `config::camera`, not
+        // Bevy's hidden default.
         Projection::Perspective(PerspectiveProjection {
             fov: config::FOV_DEGREES.to_radians(),
             ..default()
         }),
-        // Geometry edges genuinely alias here, unlike on the UI camera.
+        // IMP: 3D edges really alias, so MSAA is worth its cost.
         Msaa::Sample4,
-        // No starting transform worth choosing: `follow_player` places the
-        // camera behind the player before the first frame renders.
         Transform::default(),
         WorldCamera,
+        // IMP: one camera draws both the world and the interface, so there's
+        // no second camera to clear and blend onto the window every frame.
+        // Said outright because the debug stats window has a camera too.
+        IsDefaultUiCamera,
     ));
-}
-
-fn despawn_world_camera(mut commands: Commands, cameras: Query<Entity, With<WorldCamera>>) {
-    for entity in &cameras {
-        commands.entity(entity).despawn();
-    }
 }
